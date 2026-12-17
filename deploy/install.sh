@@ -24,10 +24,11 @@ elif command -v yum >/dev/null 2>&1; then
   yum install -y -q curl ca-certificates
 fi
 
-mkdir -p "$INSTALL_DIR"
+mkdir -p "$INSTALL_DIR/pkg"
 
 DL_URL="${MIRROR}/https://github.com/${REPO}/releases/latest/download/iptvhub-linux-${ARCH}"
 RAW_BIN_URL="https://raw.gh.tool.do/${REPO}/main/iptv"
+PKG_URL="https://raw.gh.tool.do/${REPO}/main/pkg/server"
 
 echo "==> 下载 iptvHub (${ARCH})..."
 TMP_BIN="${BIN_PATH}.tmp"
@@ -44,6 +45,11 @@ if systemctl is-active --quiet iptvhub 2>/dev/null; then
   systemctl stop iptvhub
 fi
 mv -f "$TMP_BIN" "$BIN_PATH"
+
+if [ "$ARCH" = "amd64" ]; then
+  echo "==> 下载内置桌趣 IPTV 节点包 (pkg/server)..."
+  curl -fsSL "$PKG_URL" -o "${INSTALL_DIR}/pkg/server" && chmod +x "${INSTALL_DIR}/pkg/server" || true
+fi
 
 cat >"$SVC_PATH" <<EOF
 [Unit]

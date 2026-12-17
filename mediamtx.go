@@ -1,10 +1,13 @@
 package main
 
 import (
-	_ "embed"
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -13,42 +16,99 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
-//go:embed config/mediamtx_template.yml
-var mtxTemplate string
-
-//go:embed config/mtx-snapshot-agent
-var snapAgentBinary []byte
-
-// MediaMTXNode 代表一个远程 MediaMTX 节点
+// MediaMTXNode 代表一个远程桌趣 IPTV 节点
 type MediaMTXNode struct {
 	Name        string `bson:"name" json:"name"`
 	IP          string `bson:"ip" json:"ip"`
 	SSHPort     string `bson:"ssh_port" json:"ssh_port"`
 	SSHUser     string `bson:"ssh_user" json:"ssh_user"`
 	SSHPass     string `bson:"ssh_pass" json:"ssh_pass"`
-	APIPort     string `bson:"api_port" json:"api_port"`
+	APIPort     string `bson:"api_port" json:"api_port"` // 管理端口，默认 443
 	APIUser     string `bson:"api_user" json:"api_user"`
 	APIPass     string `bson:"api_pass" json:"api_pass"`
-	HLSPort     string `bson:"hls_port" json:"hls_port"`
+	HLSPort     string `bson:"hls_port" json:"hls_port"` // 输出端口，默认 5678
 	RTSPPort    string `bson:"rtsp_port" json:"rtsp_port"`
 	MetricsPort string `bson:"metrics_port" json:"metrics_port"`
-	Status      int    `bson:"status" json:"status"` // 0: 未安装, 1: 安装中, 2: 已在线, 3: 异常
+	Status      int    `bson:"status" json:"status"` // 0: 未部署, 1: 部署中, 2: 在线, 3: 离线/异常
 	Version     string `bson:"version" json:"version"`
+	Channels    int    `bson:"channels" json:"channels"`
 }
 
 var installLogs sync.Map // map[string]chan string
 
-// RegisterMediaMTXRoutes 注册 MediaMTX 相关的所有路由
+func findLocalServerPkg() (string, error) {
+	candidates := []string{}
+	if exe, err := os.Executable(); err == nil {
+		dir := filepath.Dir(exe)
+		candidates = append(candidates,
+			filepath.Join(dir, "pkg", "server"),
+			filepath.Join(dir, "server"),
+		)
+	}
+	candidates = append(candidates,
+		"/opt/iptvhub/pkg/server",
+		"pkg/server",
+	)
+	for _, p := range candidates {
+		if st, err := os.Stat(p); err == nil && !st.IsDir() && st.Size() > 1024*1024 {
+			return p, nil
+		}
+	}
+	return "", fmt.Errorf("未找到本地桌趣 IPTV 安装包 (pkg/server)")
+}
+
+func probeZhuoQuNode(n *MediaMTXNode) {
+	if n.Status == 1 {
+		return
+	}
+	port := strings.TrimSpace(n.HLSPort)
+	if port == "" {
+		port = "5678"
+	}
+	cl := &http.Client{Timeout: 1500 * time.Millisecond}
+	resp, err := cl.Get(fmt.Sprintf("http://%s:%s/discover", n.IP, port))
+	if err != nil {
+		if n.Status == 2 {
+			n.Status = 3
+		}
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		n.Status = 3
+		return
+	}
+	var info struct {
+		Version  string `json:"version"`
+		Channels int    `json:"channels"`
+	}
+	if json.NewDecoder(resp.Body).Decode(&info) == nil {
+		n.Status = 2
+		if info.Version != "" {
+			n.Version = info.Version
+		}
+		n.Channels = info.Channels
+	}
+}
+
+// RegisterMediaMTXRoutes 注册桌趣 IPTV 节点集群管理路由
 func RegisterMediaMTXRoutes(biz *gin.RouterGroup) {
 
-	// 1. 节点列表获取
+	// 1. 节点列表获取（实时探测 /discover）
 	biz.GET("/mtx-nodes", func(c *gin.Context) {
 		list := dbListMtxNodes()
+		var wg sync.WaitGroup
 		for i := range list {
 			if list[i].SSHPass != "" {
 				list[i].SSHPass = "******"
 			}
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				probeZhuoQuNode(&list[idx])
+			}(i)
 		}
+		wg.Wait()
 		c.JSON(200, list)
 	})
 
@@ -58,6 +118,18 @@ func RegisterMediaMTXRoutes(biz *gin.RouterGroup) {
 		if err := c.ShouldBindJSON(&n); err != nil {
 			c.JSON(200, gin.H{"status": false, "msg": "参数错误"})
 			return
+		}
+		if n.SSHPort == "" {
+			n.SSHPort = "22"
+		}
+		if n.SSHUser == "" {
+			n.SSHUser = "root"
+		}
+		if n.HLSPort == "" {
+			n.HLSPort = "5678"
+		}
+		if n.APIPort == "" {
+			n.APIPort = "443"
 		}
 		if n.SSHPass == "******" {
 			if old, ok := dbFindMtxNode(n.IP); ok {
@@ -81,20 +153,23 @@ func RegisterMediaMTXRoutes(biz *gin.RouterGroup) {
 		}
 	})
 
-	// 4. 远程安装 (带 SSE 日志)
+	// 4. 本地包一键部署（直接通过 SSH 上传内置 server 二进制，不走远程拉取）
 	biz.POST("/mtx-install", func(c *gin.Context) {
 		ip := c.Query("ip")
-		var latestTag string = "v1.18.1" // 默认占位符
-		n, _ := dbFindMtxNode(ip)
+		n, ok := dbFindMtxNode(ip)
+		if !ok {
+			c.JSON(404, gin.H{"status": false, "msg": "找不到节点"})
+			return
+		}
+		pkgPath, err := findLocalServerPkg()
+		if err != nil {
+			c.JSON(500, gin.H{"status": false, "msg": err.Error()})
+			return
+		}
 
 		go func() {
-			var err error
-			var out, versionCmd, host, startCmd string
-			var confYaml, svc string
-			var runWithLog func(string, string) error
-
 			dbSetMtxStatus(ip, 1, "")
-			ch := make(chan string, 100)
+			ch := make(chan string, 128)
 			installLogs.Store(ip, ch)
 			defer installLogs.Delete(ip)
 			defer close(ch)
@@ -106,223 +181,125 @@ func RegisterMediaMTXRoutes(biz *gin.RouterGroup) {
 				}
 			}
 
-			logToFE(">>> 正在初始化远程环境...\n")
-			host = fmt.Sprintf("%s:%s", n.IP, n.SSHPort)
-			if n.SSHPort == "" {
-				host = n.IP + ":22"
+			sshPort := n.SSHPort
+			if sshPort == "" {
+				sshPort = "22"
+			}
+			host := fmt.Sprintf("%s:%s", n.IP, sshPort)
+			hlsPort := n.HLSPort
+			if hlsPort == "" {
+				hlsPort = "5678"
+			}
+			adminPort := n.APIPort
+			if adminPort == "" {
+				adminPort = "443"
 			}
 
-			runWithLog = func(name, cmd string) error {
-				logToFE(fmt.Sprintf(">>> 执行: %s...\n", name))
-				config := &ssh.ClientConfig{
-					User:            n.SSHUser,
-					Auth:            []ssh.AuthMethod{ssh.Password(n.SSHPass)},
-					HostKeyCallback: ssh.InsecureIgnoreHostKey(),
-					Timeout:         15 * time.Second,
+			runCmd := func(title, cmd string) error {
+				logToFE(fmt.Sprintf(">>> %s...\n", title))
+				out, err := runSSHCommand(host, n.SSHUser, n.SSHPass, cmd)
+				if out != "" {
+					logToFE(out + "\n")
 				}
-				client, err := ssh.Dial("tcp", host, config)
 				if err != nil {
-					return err
+					logToFE(fmt.Sprintf("!!! 失败: %v\n", err))
 				}
-				defer client.Close()
-				session, _ := client.NewSession()
-				defer session.Close()
-				stdout, _ := session.StdoutPipe()
-				stderr, _ := session.StderrPipe()
-				session.Start(cmd)
-				go func() {
-					buf := make([]byte, 1024)
-					for {
-						n, err := stdout.Read(buf)
-						if n > 0 {
-							logToFE(string(buf[:n]))
-						}
-						if err != nil {
-							break
-						}
-					}
-				}()
-				go func() {
-					buf := make([]byte, 1024)
-					for {
-						n, err := stderr.Read(buf)
-						if n > 0 {
-							logToFE(string(buf[:n]))
-						}
-						if err != nil {
-							break
-						}
-					}
-				}()
-				return session.Wait()
+				return err
 			}
 
-			// 1. 检查环境与防火墙
-			err = runWithLog("环境检测与防火墙配置", fmt.Sprintf(`
-				echo '%s' | sudo -S apt-get update
-				echo '%s' | sudo -S apt-get install -y wget tar curl ffmpeg
-				echo '>>> 检查 ffmpeg 安装路径:'
-				which ffmpeg
-				echo '%s' | sudo -S ufw allow %s/tcp
-				echo '%s' | sudo -S ufw allow %s/tcp
-				echo '%s' | sudo -S ufw allow %s/tcp
-				echo '%s' | sudo -S ufw allow %s/tcp
-				echo '%s' | sudo -S ufw allow 9996/tcp
-			`, n.SSHPass, n.SSHPass, n.SSHPass, n.APIPort, n.SSHPass, n.HLSPort, n.SSHPass, n.RTSPPort, n.SSHPass, n.MetricsPort, n.SSHPass))
-			if err != nil {
-				logToFE("!!! 环境配置失败: " + err.Error())
-				goto END
-			}
+			logToFE(fmt.Sprintf("==> 开始部署桌趣 IPTV 节点 %s (%s)\n", n.Name, n.IP))
+			logToFE(fmt.Sprintf("==> 使用本地安装包: %s\n", pkgPath))
 
-			// 2. 动态获取最新版本并下载
-			logToFE(">>> 正在查询 MediaMTX 最新发布版本...\n")
-			versionCmd = "curl -s https://api.github.com/repos/bluenviron/mediamtx/releases/latest | grep '\"tag_name\":' | sed -E 's/.*\"([^\"]+)\".*/\\1/'"
-			out, _ = runSSHCommand(host, n.SSHUser, n.SSHPass, versionCmd)
-			latestTag = strings.TrimSpace(out)
-			if latestTag == "" {
-				latestTag = "v1.18.1"
-			}
-			logToFE(">>> 目标安装版本: " + latestTag + "\n")
-
-			err = runWithLog("获取最新 MediaMTX 并安装", fmt.Sprintf(`
-				echo '%s' | sudo -S mkdir -p /opt/mediamtx
-				cd /tmp
-				echo '>>> 优先通过高速镜像源 (github.tool.do) 极速拉取安装包...'
-				wget --connect-timeout=10 --read-timeout=30 --tries=2 -O mediamtx.tar.gz "https://github.tool.do/bluenviron/mediamtx/releases/download/%s/mediamtx_%s_linux_amd64.tar.gz" || {
-					echo '>>> 镜像源连接异常，正在尝试通过官方 GitHub 兜底拉取...'
-					wget --connect-timeout=10 --read-timeout=30 --tries=2 -O mediamtx.tar.gz "https://github.com/bluenviron/mediamtx/releases/download/%s/mediamtx_%s_linux_amd64.tar.gz"
-				}
-				echo '%s' | sudo -S tar -xzf mediamtx.tar.gz -C /opt/mediamtx
-				rm mediamtx.tar.gz
-			`, n.SSHPass, latestTag, latestTag, latestTag, latestTag, n.SSHPass))
-			if err != nil {
-				logToFE("!!! 下载安装失败: " + err.Error())
+			prepCmd := "mkdir -p /home/ZhuoQu/IPTV/data /home/ZhuoQu/IPTV/cache /home/ZhuoQu/IPTV/ffmpeg && " +
+				"if ! command -v ffmpeg >/dev/null 2>&1; then " +
+				"  if command -v apt-get >/dev/null 2>&1; then DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ffmpeg curl ca-certificates; " +
+				"  elif command -v yum >/dev/null 2>&1; then yum install -y -q ffmpeg curl ca-certificates; fi; " +
+				"fi"
+			if err := runCmd("初始化目录与基础依赖 (ffmpeg)", prepCmd); err != nil {
 				dbSetMtxStatus(ip, 3, "")
-				goto END
+				return
 			}
 
-			// 3. 生成配置 (从内嵌模板渲染)
-			logToFE(">>> 正在下发全中文注释的生产级 mediamtx.yml 配置...\n")
-			{
-				replacer := strings.NewReplacer(
-					"{{MTX_USER}}", n.APIUser,
-					"{{MTX_PASS}}", n.APIPass,
-					"{{MTX_API_PORT}}", n.APIPort,
-					"{{MTX_RTSP_PORT}}", n.RTSPPort,
-					"{{MTX_HLS_PORT}}", n.HLSPort,
-					"{{MTX_METRICS_PORT}}", n.MetricsPort,
-				)
-				confYaml = replacer.Replace(mtxTemplate)
-			}
-			// 采用字符串拼接，绝对禁止对 confYaml 使用 fmt.Sprintf，防止二次污染百分号和引号
-			{
-				finalCmd := "sudo -S tee /opt/mediamtx/mediamtx.yml > /dev/null <<'EOF'\n" + n.SSHPass + "\n" + confYaml + "\nEOF"
-				runSSHCommand(host, n.SSHUser, n.SSHPass, finalCmd)
-			}
+			_ = runCmd("停止旧服务 (若存在)", "systemctl stop iptv-server 2>/dev/null || true")
 
-			// 4. 创建服务
-			logToFE(">>> 正在挂载 MediaMTX Systemd 服务...\n")
-			svc = `
+			logToFE(">>> 正在通过 SSH 上传桌趣 IPTV 主程序...\n")
+			if err := uploadFileViaSSH(host, n.SSHUser, n.SSHPass, pkgPath, "/home/ZhuoQu/IPTV/server"); err != nil {
+				logToFE(fmt.Sprintf("!!! 上传主程序失败: %v\n", err))
+				dbSetMtxStatus(ip, 3, "")
+				return
+			}
+			logToFE("==> 主程序上传完成 (/home/ZhuoQu/IPTV/server)\n")
+
+			svcScript := fmt.Sprintf(`chmod +x /home/ZhuoQu/IPTV/server
+cat >/etc/systemd/system/iptv-server.service <<'EOF'
 [Unit]
-Description=MediaMTX
-After=network.target
+Description=Standalone IPTV Server
+After=network-online.target
+Wants=network-online.target
 
 [Service]
-ExecStart=/opt/mediamtx/mediamtx /opt/mediamtx/mediamtx.yml
+Type=simple
+WorkingDirectory=/home/ZhuoQu/IPTV
+ExecStart=/home/ZhuoQu/IPTV/server -db /home/ZhuoQu/IPTV/data/iptv.db -data /home/ZhuoQu/IPTV/cache -ffdir /home/ZhuoQu/IPTV/ffmpeg -tls-dir /home/ZhuoQu/IPTV/data/tls -admin :%s
 Restart=always
-User=root
+RestartSec=3
+LimitNOFILE=65535
 
 [Install]
 WantedBy=multi-user.target
-`
-			{
-				finalSvcCmd := "sudo -S tee /etc/systemd/system/mediamtx.service > /dev/null <<'EOF'\n" + n.SSHPass + "\n" + svc + "\nEOF"
-				runSSHCommand(host, n.SSHUser, n.SSHPass, finalSvcCmd)
+EOF
+
+cat >/usr/local/bin/iptvctl <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+SVC="iptv-server"
+case "${1:-status}" in
+  start)   systemctl start "$SVC" && echo "IPTV 服务已启动" ;;
+  stop)    systemctl stop "$SVC" && echo "IPTV 服务已停止" ;;
+  restart) systemctl restart "$SVC" && echo "IPTV 服务已重启" ;;
+  status)  systemctl status "$SVC" --no-pager ;;
+  logs)    journalctl -u "$SVC" -n 80 -f --no-pager ;;
+  *) echo "用法: iptvctl {start|stop|restart|status|logs}"; exit 1 ;;
+esac
+EOF
+chmod +x /usr/local/bin/iptvctl`, adminPort)
+
+			if err := runCmd("写入 systemd 服务与 iptvctl", svcScript); err != nil {
+				dbSetMtxStatus(ip, 3, "")
+				return
 			}
 
-			// 4.5 下发并挂载独立快照 Agent 服务
-			logToFE(">>> 正在下发本地快照探活守护进程 (mtx-snapshot-agent)...\n")
-			{
-				config := &ssh.ClientConfig{
-					User:            n.SSHUser,
-					Auth:            []ssh.AuthMethod{ssh.Password(n.SSHPass)},
-					HostKeyCallback: ssh.InsecureIgnoreHostKey(),
-					Timeout:         30 * time.Second,
-				}
-				client, err := ssh.Dial("tcp", host, config)
-				if err == nil {
-					session, _ := client.NewSession()
-					stdin, _ := session.StdinPipe()
-					go func() {
-						defer stdin.Close()
-						stdin.Write(snapAgentBinary)
-					}()
-					session.Run("cat > /tmp/mtx_snap_upload")
-					session.Close()
+			fwCmd := fmt.Sprintf(`if command -v ufw >/dev/null 2>&1; then
+  ufw allow 80/tcp >/dev/null 2>&1 || true
+  ufw allow %s/tcp >/dev/null 2>&1 || true
+  ufw allow %s/tcp >/dev/null 2>&1 || true
+  ufw allow %s/udp >/dev/null 2>&1 || true
+  ufw status | head -n 20 || true
+elif command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld; then
+  firewall-cmd --permanent --add-port=80/tcp >/dev/null 2>&1 || true
+  firewall-cmd --permanent --add-port=%s/tcp >/dev/null 2>&1 || true
+  firewall-cmd --permanent --add-port=%s/tcp >/dev/null 2>&1 || true
+  firewall-cmd --permanent --add-port=%s/udp >/dev/null 2>&1 || true
+  firewall-cmd --reload >/dev/null 2>&1 || true
+else
+  echo "未检测到 ufw/firewalld，跳过防火墙配置"
+fi`, adminPort, hlsPort, hlsPort, adminPort, hlsPort, hlsPort)
+			_ = runCmd(fmt.Sprintf("放行防火墙端口 (80, %s, %s/tcp+udp)", adminPort, hlsPort), fwCmd)
 
-					moveCmd := fmt.Sprintf("echo '%s' | sudo -S mv /tmp/mtx_snap_upload /opt/mediamtx/mtx-snapshot-agent && echo '%s' | sudo -S chmod +x /opt/mediamtx/mtx-snapshot-agent", n.SSHPass, n.SSHPass)
-					s2, _ := client.NewSession()
-					s2.Run(moveCmd)
-					s2.Close()
-					client.Close()
-				} else {
-					logToFE("!!! 连接快照传输通道失败: " + err.Error() + "\n")
-				}
+			if err := runCmd("启动 iptv-server 服务", "systemctl daemon-reload && systemctl enable --now iptv-server && sleep 2 && systemctl is-active iptv-server"); err != nil {
+				dbSetMtxStatus(ip, 3, "")
+				return
 			}
 
-			logToFE(">>> 正在挂载快照 Agent Systemd 服务...\n")
-			{
-				snapSvc := `
-[Unit]
-Description=MediaMTX Snapshot Agent
-After=network.target mediamtx.service
-
-[Service]
-WorkingDirectory=/opt/mediamtx
-ExecStart=/opt/mediamtx/mtx-snapshot-agent
-Restart=always
-User=root
-
-[Install]
-WantedBy=multi-user.target
-`
-				finalSnapSvcCmd := "sudo -S tee /etc/systemd/system/mtx-snapshot.service > /dev/null <<'EOF'\n" + n.SSHPass + "\n" + snapSvc + "\nEOF"
-				runSSHCommand(host, n.SSHUser, n.SSHPass, finalSnapSvcCmd)
-			}
-
-			// 5. 启动并校验
-			logToFE(">>> 执行: 权限修正与启动双服务矩阵...\n")
-			startCmd = fmt.Sprintf(`
-				echo '%s' | sudo -S chmod +x /opt/mediamtx/mediamtx
-				echo '%s' | sudo -S systemctl daemon-reload
-				echo '%s' | sudo -S systemctl enable mediamtx
-				echo '%s' | sudo -S systemctl restart mediamtx
-				echo '%s' | sudo -S systemctl enable mtx-snapshot
-				echo '%s' | sudo -S systemctl restart mtx-snapshot
-				echo '>>> 实时启动状态检查:'
-				echo '%s' | sudo -S systemctl status mediamtx --no-pager
-				echo '%s' | sudo -S systemctl status mtx-snapshot --no-pager
-			`, n.SSHPass, n.SSHPass, n.SSHPass, n.SSHPass, n.SSHPass, n.SSHPass, n.SSHPass, n.SSHPass)
-
-			err = runWithLog("启动服务监控", startCmd)
-			if err == nil {
-				logToFE("\n>>> 恭喜！MediaMTX 与快照双引擎安装成功并已上线！\n")
-			} else {
-				logToFE("\n!!! 启动服务可能存在异常，请检查上方 Status 输出。\n")
-			}
-
-		END:
-			finalStatus := 2
-			if err != nil {
-				finalStatus = 3
-			}
-			dbSetMtxStatus(ip, finalStatus, latestTag)
-			time.Sleep(2 * time.Second)
+			logToFE("\n>>> 部署成功！服务已在目标服务器启动。\n")
+			dbSetMtxStatus(ip, 2, "standalone")
+			time.Sleep(1 * time.Second)
 		}()
-		c.JSON(200, gin.H{"status": true, "msg": "安装任务已下发"})
+
+		c.JSON(200, gin.H{"status": true, "msg": "本地包部署任务已启动"})
 	})
 
-	// 5. 获取实时日志 (SSE)
+	// 5. 获取实时部署日志 (SSE)
 	biz.GET("/mtx-install-logs", func(c *gin.Context) {
 		ip := c.Query("ip")
 		val, ok := installLogs.Load(ip)
@@ -343,200 +320,95 @@ WantedBy=multi-user.target
 		})
 	})
 
-	// 6. 服务控制
+	// 6. 节点启停控制 (iptvctl)
 	biz.POST("/mtx-control", func(c *gin.Context) {
 		ip, action := c.Query("ip"), c.Query("action")
-		n, _ := dbFindMtxNode(ip)
-		host := fmt.Sprintf("%s:%s", n.IP, n.SSHPort)
-		if n.SSHPort == "" {
-			host = n.IP + ":22"
-		}
-
-		if action == "uninstall" {
-			// 卸载逻辑改为异步日志模式
-			go func() {
-				ch := make(chan string, 100)
-				installLogs.Store(ip, ch)
-				defer installLogs.Delete(ip)
-				defer close(ch)
-
-				logToFE := func(msg string) {
-					select {
-					case ch <- msg:
-					default:
-					}
-				}
-				runWithLog := func(name, cmd string) error {
-					logToFE(fmt.Sprintf(">>> 执行: %s...\n", name))
-					config := &ssh.ClientConfig{
-						User: n.SSHUser, Auth: []ssh.AuthMethod{ssh.Password(n.SSHPass)},
-						HostKeyCallback: ssh.InsecureIgnoreHostKey(), Timeout: 10 * time.Second,
-					}
-					client, err := ssh.Dial("tcp", host, config)
-					if err != nil {
-						return err
-					}
-					defer client.Close()
-					session, _ := client.NewSession()
-					defer session.Close()
-					stdout, _ := session.StdoutPipe()
-					stderr, _ := session.StderrPipe()
-					session.Start(cmd)
-					go func() {
-						buf := make([]byte, 1024)
-						for {
-							n, err := stdout.Read(buf)
-							if n > 0 {
-								logToFE(string(buf[:n]))
-							}
-							if err != nil {
-								break
-							}
-						}
-					}()
-					go func() {
-						buf := make([]byte, 1024)
-						for {
-							n, err := stderr.Read(buf)
-							if n > 0 {
-								logToFE(string(buf[:n]))
-							}
-							if err != nil {
-								break
-							}
-						}
-					}()
-					return session.Wait()
-				}
-
-				logToFE(">>> 正在启动 MediaMTX 与快照矩阵彻底卸载程序...\n")
-				// 1. 停止并禁用双引擎服务 (增加 || true 容错，防止服务不存在时中断)
-				err := runWithLog("停止并禁用服务", fmt.Sprintf("echo '%s' | sudo -S -p '' systemctl stop mediamtx || true; echo '%s' | sudo -S -p '' systemctl disable mediamtx || true; echo '%s' | sudo -S -p '' systemctl stop mtx-snapshot || true; echo '%s' | sudo -S -p '' systemctl disable mtx-snapshot || true", n.SSHPass, n.SSHPass, n.SSHPass, n.SSHPass))
-				if err != nil {
-					logToFE("\n!!! 停止服务指令执行异常: " + err.Error() + "\n")
-				}
-
-				// 2. 清理系统文件与目录 (使用 -v 显示详情)
-				err = runWithLog("清理系统文件与目录", fmt.Sprintf("echo '%s' | sudo -S -p '' rm -fv /etc/systemd/system/mediamtx.service || true; echo '%s' | sudo -S -p '' rm -fv /etc/systemd/system/mtx-snapshot.service || true; echo '%s' | sudo -S -p '' rm -rfv /opt/mediamtx; echo '%s' | sudo -S -p '' systemctl daemon-reload", n.SSHPass, n.SSHPass, n.SSHPass, n.SSHPass))
-				if err != nil {
-					logToFE("\n!!! 清理文件失败: " + err.Error() + "\n")
-					return
-				}
-
-				// 3. 最终确认
-				logToFE(">>> 正在进行最后的物理状态校验...\n")
-				err = runWithLog("校验残留情况", "ls -d /opt/mediamtx 2>&1 || echo 'CONFIRMED: Directory is gone.'")
-
-				logToFE("\n>>> 恭喜！MediaMTX 与伴随快照服务已从服务器彻底卸载并清理完毕！\n")
-				dbSetMtxStatus(ip, 0, "")
-				time.Sleep(2 * time.Second)
-			}()
-			c.JSON(200, gin.H{"status": true, "msg": "卸载任务已启动"})
+		n, ok := dbFindMtxNode(ip)
+		if !ok {
+			c.JSON(404, gin.H{"status": false, "msg": "节点不存在"})
 			return
 		}
+		sshPort := n.SSHPort
+		if sshPort == "" {
+			sshPort = "22"
+		}
+		host := fmt.Sprintf("%s:%s", n.IP, sshPort)
 
 		var cmd string
 		switch action {
+		case "start":
+			cmd = "systemctl start iptv-server"
 		case "restart":
-			cmd = fmt.Sprintf("echo '%s' | sudo -S systemctl restart mediamtx && echo '%s' | sudo -S systemctl restart mtx-snapshot", n.SSHPass, n.SSHPass)
+			cmd = "systemctl restart iptv-server"
 		case "stop":
-			cmd = fmt.Sprintf("echo '%s' | sudo -S systemctl stop mediamtx && echo '%s' | sudo -S systemctl stop mtx-snapshot", n.SSHPass, n.SSHPass)
+			cmd = "systemctl stop iptv-server"
+		default:
+			c.JSON(400, gin.H{"status": false, "msg": "不支持的操作"})
+			return
 		}
-		_, err := runSSHCommand(host, n.SSHUser, n.SSHPass, cmd)
-		if err != nil {
-			c.JSON(200, gin.H{"status": false, "msg": "操作失败"})
+		if out, err := runSSHCommand(host, n.SSHUser, n.SSHPass, cmd); err != nil {
+			c.JSON(200, gin.H{"status": false, "msg": fmt.Sprintf("操作失败: %v %s", err, out)})
+			return
+		}
+		if action == "stop" {
+			dbSetMtxStatus(ip, 3, "")
 		} else {
-			if action == "uninstall" {
-				dbSetMtxStatus(ip, 0, "")
-			}
-			c.JSON(200, gin.H{"status": true})
+			dbSetMtxStatus(ip, 2, "")
 		}
-	})
-
-	// 7. API 代理
-	biz.Any("/mtx-proxy/:ip/*action", func(c *gin.Context) {
-		ip, action := c.Param("ip"), c.Param("action")
-		n, _ := dbFindMtxNode(ip)
-		targetURL := fmt.Sprintf("http://%s:%s/v3%s", n.IP, n.APIPort, action)
-		if c.Request.URL.RawQuery != "" {
-			targetURL += "?" + c.Request.URL.RawQuery
-		}
-
-		req, err := http.NewRequest(c.Request.Method, targetURL, c.Request.Body)
-		if err != nil {
-			c.JSON(500, gin.H{"error": "Failed to create request"})
-			return
-		}
-
-		// 关键点：注入 Basic Auth 认证头
-		req.SetBasicAuth(n.APIUser, n.APIPass)
-
-		// 透传必要的 Header
-		req.Header.Set("Content-Type", c.GetHeader("Content-Type"))
-		req.Header.Set("Accept", "application/json")
-
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			c.JSON(500, gin.H{"error": "Target node unreachable"})
-			return
-		}
-		defer resp.Body.Close()
-
-		c.Status(resp.StatusCode)
-		io.Copy(c.Writer, resp.Body)
-	})
-
-	// 8. 截图控制与静态出图代理
-	biz.Any("/mtx-snap/:ip/*action", func(c *gin.Context) {
-		ip, action := c.Param("ip"), c.Param("action")
-		n, _ := dbFindMtxNode(ip)
-
-		targetURL := fmt.Sprintf("http://%s:9996%s", n.IP, action)
-		if c.Request.URL.RawQuery != "" {
-			targetURL += "?" + c.Request.URL.RawQuery
-		}
-
-		req, err := http.NewRequest(c.Request.Method, targetURL, c.Request.Body)
-		if err != nil {
-			c.JSON(500, gin.H{"error": "Failed to create request"})
-			return
-		}
-		// 只有 /api/ 前缀才注入 Basic Auth
-		if strings.HasPrefix(action, "/api/") {
-			req.SetBasicAuth(n.APIUser, n.APIPass)
-		}
-		req.Header.Set("Content-Type", c.GetHeader("Content-Type"))
-
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			c.JSON(500, gin.H{"error": "Snapshot agent unreachable"})
-			return
-		}
-		defer resp.Body.Close()
-
-		c.Status(resp.StatusCode)
-		io.Copy(c.Writer, resp.Body)
+		c.JSON(200, gin.H{"status": true})
 	})
 }
 
-// runSSHCommand 执行远程 SSH 命令
-func runSSHCommand(host, user, pass string, cmd string) (string, error) {
-	config := &ssh.ClientConfig{
+func sshDial(host, user, pass string) (*ssh.Client, error) {
+	cfg := &ssh.ClientConfig{
 		User:            user,
 		Auth:            []ssh.AuthMethod{ssh.Password(pass)},
 		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
-		Timeout:         15 * time.Second,
+		Timeout:         10 * time.Second,
 	}
-	client, err := ssh.Dial("tcp", host, config)
+	return ssh.Dial("tcp", host, cfg)
+}
+
+func runSSHCommand(host, user, pass, cmd string) (string, error) {
+	client, err := sshDial(host, user, pass)
 	if err != nil {
 		return "", err
 	}
 	defer client.Close()
+
 	session, err := client.NewSession()
 	if err != nil {
 		return "", err
 	}
 	defer session.Close()
-	out, err := session.CombinedOutput(cmd)
-	return string(out), err
+
+	var buf bytes.Buffer
+	session.Stdout = &buf
+	session.Stderr = &buf
+	err = session.Run(cmd)
+	return buf.String(), err
+}
+
+func uploadFileViaSSH(host, user, pass, localPath, remotePath string) error {
+	f, err := os.Open(localPath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	client, err := sshDial(host, user, pass)
+	if err != nil {
+		return err
+	}
+	defer client.Close()
+
+	session, err := client.NewSession()
+	if err != nil {
+		return err
+	}
+	defer session.Close()
+
+	session.Stdin = f
+	tmpPath := remotePath + ".tmp"
+	return session.Run(fmt.Sprintf("cat > %s && chmod +x %s && mv -f %s %s", tmpPath, tmpPath, tmpPath, remotePath))
 }

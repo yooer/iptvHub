@@ -126,10 +126,13 @@
     <div class="card">
         <div class="card-header">
             <div class="card-icon purple"><i class="fa-solid fa-list-ul"></i></div>
-            <div>
+            <div style="flex:1;">
                 <div class="card-title">映射明细列表</div>
                 <div class="card-subtitle" id="list_count">加载中...</div>
             </div>
+            <select id="node_filter" class="input-field" style="width:auto;min-width:210px;padding:7px 12px;font-size:12px;" onchange="render()">
+                <option value="">全部节点（总览）</option>
+            </select>
         </div>
         <div class="table-scroll">
             <table>
@@ -222,6 +225,35 @@
     </div>
 </div>
 
+<!-- Sync Modal -->
+<div id="sync_modal" class="modal-overlay">
+    <div class="modal-box" style="max-width:520px;">
+        <div class="modal-header">
+            <span class="modal-title"><i class="fa-solid fa-arrows-rotate" style="color:#10B981;margin-right:8px;"></i>自动关联桌趣 IPTV 频道 ID</span>
+            <button class="modal-close" onclick="closeSync()"><i class="fa-solid fa-xmark"></i></button>
+        </div>
+        <div class="modal-body" style="display:flex;flex-direction:column;gap:16px;">
+            <div class="template-hint" style="margin-bottom:0;">
+                <p>从桌趣 IPTV 节点的 <code>/playlist.m3u?type=hls</code> 自动拉取频道并按名称匹配 <code>ch_xxxxxxxx</code> ID。</p>
+            </div>
+            <div>
+                <label class="form-label" style="display:block;margin-bottom:8px;">选择已配置的桌趣 IPTV 节点:</label>
+                <select id="sync_node_sel" class="input-field" onchange="onSyncNodePick()">
+                    <option value="">手动输入节点地址</option>
+                </select>
+            </div>
+            <div>
+                <label class="form-label" style="display:block;margin-bottom:8px;">节点地址:</label>
+                <input type="text" id="sync_url" class="input-field" placeholder="http://10.239.112.163:5678">
+            </div>
+        </div>
+        <div class="modal-footer">
+            <button class="btn-outline" onclick="closeSync()">取消</button>
+            <button class="btn-submit" style="padding:9px 24px;" onclick="doSyncIPTV()">开始关联</button>
+        </div>
+    </div>
+</div>
+
 <!-- Export Modal -->
 <div id="export_modal" class="modal-overlay">
     <div class="modal-box" style="max-width:680px;">
@@ -250,12 +282,61 @@
 
 <script>
     let menuList = [];
+    let sourceList = [];
+    let healthMap = {};
 
     async function init() {
-        const res = await fetch('/dash/biz/menu', { headers: { 'dreamId': localStorage.getItem('dreamId') } });
-        if (res.status === 401) return location.href = '/dash/login';
-        menuList = (await res.json() || []).sort((a, b) => a.sort - b.sort);
+        const headers = { 'dreamId': localStorage.getItem('dreamId') };
+        const [mRes, sRes, hRes] = await Promise.all([
+            fetch('/dash/biz/menu', { headers }),
+            fetch('/dash/biz/sources', { headers }).catch(() => null),
+            fetch('/dash/biz/health', { headers }).catch(() => null),
+        ]);
+        if (mRes.status === 401) return location.href = '/dash/login';
+        menuList = (await mRes.json() || []).sort((a, b) => a.sort - b.sort);
+        if (sRes && sRes.ok) sourceList = await sRes.json() || [];
+        if (hRes && hRes.ok) healthMap = await hRes.json() || {};
+        fillNodeSelects();
         render();
+    }
+
+    function fillNodeSelects() {
+        const nf = document.getElementById('node_filter');
+        const cur = nf.value;
+        nf.innerHTML = '<option value="">全部节点（总览）</option>' + sourceList.map(s =>
+            `<option value="${s.name}">${s.name} (${s.ip}:${s.port} · ${s.type})</option>`
+        ).join('');
+        nf.value = cur;
+
+        const sf = document.getElementById('sync_node_sel');
+        const zqNodes = sourceList.filter(s => ['zhuoquiptv', 'zhuoqu', 'iptv'].includes((s.type || '').toLowerCase()));
+        sf.innerHTML = zqNodes.map(s =>
+            `<option value="http://${s.ip}:${s.port}">${s.name} (http://${s.ip}:${s.port})</option>`
+        ).join('') + '<option value="">手动输入节点地址</option>';
+        if (zqNodes.length && !document.getElementById('sync_url').value) {
+            document.getElementById('sync_url').value = `http://${zqNodes[0].ip}:${zqNodes[0].port}`;
+        }
+    }
+
+    function onSyncNodePick() {
+        const v = document.getElementById('sync_node_sel').value;
+        if (v) document.getElementById('sync_url').value = v;
+    }
+
+    function nodeBadge(m) {
+        const nodeName = document.getElementById('node_filter').value;
+        if (!nodeName) return '';
+        const src = sourceList.find(s => s.name === nodeName);
+        if (!src) return '';
+        const h = healthMap[nodeName];
+        if (!h || !h.online) return '<span style="margin-left:8px;font-size:11px;padding:2px 8px;border-radius:12px;background:#fef2f2;color:#ef4444;">节点离线</span>';
+        const isZq = ['zhuoquiptv', 'zhuoqu', 'iptv'].includes((src.type || '').toLowerCase());
+        if (!isZq) return '<span style="margin-left:8px;font-size:11px;padding:2px 8px;border-radius:12px;background:#ecfdf5;color:#10B981;">腾龙在线</span>';
+        const chs = h.channels || [];
+        if (m.iptv_id && chs.includes(m.iptv_id)) {
+            return '<span style="margin-left:8px;font-size:11px;padding:2px 8px;border-radius:12px;background:#ecfdf5;color:#10B981;">有源在线</span>';
+        }
+        return '<span style="margin-left:8px;font-size:11px;padding:2px 8px;border-radius:12px;background:#fffbeb;color:#d97706;">缺失(兜底c1h)</span>';
     }
 
     function render() {
@@ -269,7 +350,7 @@
             <tr>
                 <td><span class="sort-num">${m.sort}</span></td>
                 <td><span class="ch-id">${m.id}</span></td>
-                <td><span class="ch-name">${m.name}</span></td>
+                <td><span class="ch-name">${m.name}</span>${nodeBadge(m)}</td>
                 <td><input type="text" class="input-field" style="padding:5px 10px;font-size:12px;font-family:monospace;max-width:160px;" value="${m.iptv_id || ''}" placeholder="未关联" onchange="updateIptvId(${i}, this.value)"></td>
                 <td class="td-center">
                     <label class="toggle">
@@ -312,25 +393,21 @@
         apiReq('/dash/biz/menu', 'POST', [{ ...menuList[i], iptv_id: val.trim() }]);
     }
 
-    async function syncIPTV() {
-        const { value: url, isConfirmed } = await Swal.fire({
-            title: '自动关联 IPTV 频道 ID',
-            input: 'text',
-            inputLabel: '输入桌趣 IPTV 节点地址（留空则自动使用已配置的桌趣 IPTV 调度节点）',
-            inputPlaceholder: 'http://10.239.112.163:5678',
-            showCancelButton: true,
-            confirmButtonColor: '#10B981',
-            confirmButtonText: '开始关联',
-            cancelButtonText: '取消'
-        });
-        if (!isConfirmed) return;
+    function syncIPTV() {
+        fillNodeSelects();
+        document.getElementById('sync_modal').classList.add('open');
+    }
+    function closeSync() { document.getElementById('sync_modal').classList.remove('open'); }
+    async function doSyncIPTV() {
+        const url = document.getElementById('sync_url').value.trim();
         const res = await fetch('/dash/biz/menu/sync', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', 'dreamId': localStorage.getItem('dreamId') },
-            body: JSON.stringify({ url: (url || '').trim() })
+            body: JSON.stringify({ url })
         });
         const r = await res.json();
         if (r.status) {
+            closeSync();
             Swal.fire({ icon: 'success', title: '关联完成', text: `成功匹配 ${r.matched} / ${r.total} 个频道（节点共 ${r.parsed} 个频道）`, confirmButtonColor: '#10B981' });
             init();
         } else {

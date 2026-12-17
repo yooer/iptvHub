@@ -12,6 +12,7 @@ import (
 	"io/fs"
 	"log"
 	"math/rand"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"os"
@@ -43,7 +44,6 @@ const NavbarTemplate = `
     <a href="/dash/menu"     class="nav-link {{ACTIVE_MENU}}">节目映射</a>
     <a href="/dash/mediamtx" class="nav-link {{ACTIVE_MEDIAMTX}}">节点管理</a>
     <a href="/dash/users"    class="nav-link {{ACTIVE_USERS}}">用户管理</a>
-    <a href="/dash/system"   class="nav-link {{ACTIVE_SYSTEM}}">系统设置</a>
 </div>`
 
 //go:embed views/*.html
@@ -416,6 +416,7 @@ func runServer(portStr string) {
 	loadConfig()
 	initDB()
 	startSessionCleaner() // 启动 Session 过期清理后台任务
+	startHealthMonitor()  // 启动调度节点与频道在线状态巡检
 
 	// 初始化带连接池的全局 HTTP 客户端
 	httpClient = &http.Client{
@@ -509,24 +510,15 @@ func runServer(portStr string) {
 		}
 
 		name := strings.TrimSuffix(filename, ".m3u8")
-		var redirectURL string
-		// 统一转换为小写进行匹配，增强容错性
-		archType := strings.ToLower(source.Type)
-
-		if archType == "zhuoquiptv" || archType == "zhuoqu" || archType == "iptv" {
-			targetID := name
-			cacheLock.RLock()
-			if mapped := cacheMenuMap[strings.ToLower(name)]; mapped != "" {
-				targetID = mapped
-			}
-			cacheLock.RUnlock()
-			redirectURL = fmt.Sprintf("http://%s:%s/hls/%s/index.m3u8", source.IP, source.Port, targetID)
-		} else {
-			// 默认为 TamronOS 格式
-			redirectURL = fmt.Sprintf("http://%s:%s/%s.m3u8", source.IP, source.Port, name)
+		redirectURL := pickDispatchURL(sources, source, name)
+		if redirectURL == "" && !strings.EqualFold(name, "c1h") {
+			// 所有节点均无该频道或离线时，兜底跳转到 c1h (CCTV-1)
+			redirectURL = pickDispatchURL(sources, source, "c1h")
 		}
-		
-		log.Printf("[IPTV 调度] 类型: %s, %s -> %s", source.Type, filename, redirectURL)
+		if redirectURL == "" {
+			// 最终兜底（即使健康检查未通过仍按主权重节点返回）
+			redirectURL = buildSourceURL(source, name)
+		}
 
 		// 保留原有的 URL 查询参数
 		if c.Request.URL.RawQuery != "" {
@@ -931,6 +923,7 @@ func runServer(portStr string) {
 					c.JSON(200, gin.H{"status": true})
 				})
 				biz.POST("/menu/sync", handleSyncMenuIPTV)
+				biz.GET("/health", handleGetHealth)
 
 				// MediaMTX 路由注册
 				RegisterMediaMTXRoutes(biz)
@@ -1093,4 +1086,138 @@ func handleSyncMenuIPTV(c *gin.Context) {
 	}
 	loadCache()
 	c.JSON(200, gin.H{"status": true, "matched": matched, "total": len(list), "parsed": len(nameToID), "unmatched": unmatched})
+}
+
+type nodeHealth struct {
+	Online    bool            `json:"online"`
+	Channels  map[string]bool `json:"-"`
+	ChList    []string        `json:"channels,omitempty"`
+	CheckedAt int64           `json:"checked_at"`
+}
+
+var (
+	healthLock  sync.RWMutex
+	healthCache = make(map[string]nodeHealth)
+)
+
+func startHealthMonitor() {
+	go func() {
+		refreshHealthOnce()
+		ticker := time.NewTicker(15 * time.Second)
+		defer ticker.Stop()
+		for range ticker.C {
+			refreshHealthOnce()
+		}
+	}()
+}
+
+func refreshHealthOnce() {
+	cacheLock.RLock()
+	sources := append([]M3u8Source(nil), cacheSources...)
+	cacheLock.RUnlock()
+
+	cl := &http.Client{Timeout: 3 * time.Second}
+	next := make(map[string]nodeHealth, len(sources))
+	for _, s := range sources {
+		if !s.Active {
+			continue
+		}
+		nh := nodeHealth{Channels: make(map[string]bool), CheckedAt: time.Now().Unix()}
+		arch := strings.ToLower(s.Type)
+		if arch == "zhuoquiptv" || arch == "zhuoqu" || arch == "iptv" {
+			u := fmt.Sprintf("http://%s:%s/playlist.m3u?type=hls", s.IP, s.Port)
+			resp, err := cl.Get(u)
+			if err == nil {
+				raw, _ := io.ReadAll(resp.Body)
+				resp.Body.Close()
+				if resp.StatusCode == 200 {
+					nh.Online = true
+					for _, line := range strings.Split(string(raw), "\n") {
+						line = strings.TrimSpace(line)
+						if idx := strings.Index(line, "/hls/"); idx >= 0 {
+							rest := line[idx+5:]
+							if slash := strings.Index(rest, "/"); slash > 0 {
+								id := rest[:slash]
+								if !nh.Channels[id] {
+									nh.Channels[id] = true
+									nh.ChList = append(nh.ChList, id)
+								}
+							}
+						}
+					}
+				}
+			}
+		} else {
+			conn, err := net.DialTimeout("tcp", net.JoinHostPort(s.IP, s.Port), 2*time.Second)
+			if err == nil {
+				nh.Online = true
+				_ = conn.Close()
+			}
+		}
+		next[s.Name] = nh
+	}
+
+	healthLock.Lock()
+	healthCache = next
+	healthLock.Unlock()
+}
+
+func buildSourceURL(s M3u8Source, name string) string {
+	arch := strings.ToLower(s.Type)
+	if arch == "zhuoquiptv" || arch == "zhuoqu" || arch == "iptv" {
+		targetID := name
+		cacheLock.RLock()
+		if mapped := cacheMenuMap[strings.ToLower(name)]; mapped != "" {
+			targetID = mapped
+		}
+		cacheLock.RUnlock()
+		return fmt.Sprintf("http://%s:%s/hls/%s/index.m3u8", s.IP, s.Port, targetID)
+	}
+	return fmt.Sprintf("http://%s:%s/%s.m3u8", s.IP, s.Port, name)
+}
+
+func canServe(s M3u8Source, name string) bool {
+	healthLock.RLock()
+	nh, known := healthCache[s.Name]
+	healthLock.RUnlock()
+	if !known {
+		return true
+	}
+	if !nh.Online {
+		return false
+	}
+	arch := strings.ToLower(s.Type)
+	if arch == "zhuoquiptv" || arch == "zhuoqu" || arch == "iptv" {
+		targetID := name
+		cacheLock.RLock()
+		if mapped := cacheMenuMap[strings.ToLower(name)]; mapped != "" {
+			targetID = mapped
+		}
+		cacheLock.RUnlock()
+		if len(nh.Channels) > 0 && !nh.Channels[targetID] {
+			return false
+		}
+	}
+	return true
+}
+
+func pickDispatchURL(sources []M3u8Source, primary M3u8Source, name string) string {
+	if canServe(primary, name) {
+		return buildSourceURL(primary, name)
+	}
+	for _, s := range sources {
+		if s.Name == primary.Name {
+			continue
+		}
+		if canServe(s, name) {
+			return buildSourceURL(s, name)
+		}
+	}
+	return ""
+}
+
+func handleGetHealth(c *gin.Context) {
+	healthLock.RLock()
+	defer healthLock.RUnlock()
+	c.JSON(200, healthCache)
 }

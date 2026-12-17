@@ -75,7 +75,7 @@ CREATE TABLE IF NOT EXISTS mediamtx_nodes (
 	if err := db.QueryRow(`SELECT COUNT(*) FROM members`).Scan(&cnt); err == nil && cnt == 0 {
 		h := md5.Sum([]byte("123456"))
 		_, _ = db.Exec(`INSERT INTO members(mail, password, level, name) VALUES(?, ?, 100, '超级管理员')`,
-			"admin@iptv.com", hex.EncodeToString(h[:]))
+			"admin@iptv.com", passwd(hex.EncodeToString(h[:])))
 		log.Println("[初始化] SQLite 已创建默认管理员: admin@iptv.com / 123456")
 	}
 
