@@ -904,12 +904,14 @@ func runServer(portStr string) {
 					c.ShouldBindJSON(&s)
 					_ = dbUpsertSource(s)
 					loadCache()
+					go refreshHealthOnce()
 					c.JSON(200, gin.H{"status": true})
 				})
 				biz.DELETE("/sources", func(c *gin.Context) {
 					name := c.Query("name")
 					_ = dbDeleteSource(name)
 					loadCache()
+					go refreshHealthOnce()
 					c.JSON(200, gin.H{"status": true})
 				})
 
@@ -1264,6 +1266,9 @@ func pickDispatchURL(sources []M3u8Source, primary M3u8Source, name string) stri
 }
 
 func handleGetHealth(c *gin.Context) {
+	if c.Query("refresh") == "1" {
+		refreshHealthOnce()
+	}
 	healthLock.RLock()
 	defer healthLock.RUnlock()
 	c.JSON(200, healthCache)

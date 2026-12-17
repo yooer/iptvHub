@@ -116,7 +116,7 @@
             <p>维护频道 ID 与播放地址的映射关系，支持批量导入与节目单生成</p>
         </div>
         <div class="header-actions">
-            <button class="btn-outline" onclick="init()"><i class="fa-solid fa-rotate" style="margin-right:6px;"></i>刷新状态</button>
+            <button class="btn-outline" onclick="init(true)"><i class="fa-solid fa-rotate" style="margin-right:6px;"></i>刷新状态</button>
             <button class="btn-outline" onclick="openExport()"><i class="fa-solid fa-file-export" style="margin-right:6px;"></i>生成节目单</button>
             <button class="btn-primary" onclick="openImport()"><i class="fa-solid fa-file-import" style="margin-right:6px;"></i>批量导入</button>
         </div>
@@ -285,12 +285,12 @@
     let sourceList = [];
     let healthMap = {};
 
-    async function init() {
+    async function init(forceRefresh) {
         const headers = { 'dreamId': localStorage.getItem('dreamId') };
         const [mRes, sRes, hRes] = await Promise.all([
             fetch('/dash/biz/menu', { headers }),
             fetch('/dash/biz/sources', { headers }).catch(() => null),
-            fetch('/dash/biz/health', { headers }).catch(() => null),
+            fetch('/dash/biz/health' + (forceRefresh ? '?refresh=1' : ''), { headers }).catch(() => null),
         ]);
         if (mRes.status === 401) return location.href = '/dash/login';
         menuList = (await mRes.json() || []).sort((a, b) => a.sort - b.sort);
@@ -334,21 +334,24 @@
         const list = filterNode ? sourceList.filter(s => s.name === filterNode) : sourceList.filter(s => s.active);
         if (!list.length) return '<span style="font-size:12px;color:#94a3b8;">暂无启用节点</span>';
         return list.map(src => {
-            const h = healthMap[src.name];
-            if (!h || !h.online) {
-                return `<span style="display:inline-flex;align-items:center;gap:4px;margin:2px 4px 2px 0;font-size:11px;padding:2px 8px;border-radius:12px;background:#fef2f2;color:#ef4444;">${src.name} · 离线</span>`;
-            }
             const isZq = ['zhuoquiptv', 'zhuoqu', 'iptv'].includes((src.type || '').toLowerCase());
+            const ico = isZq ? '<i class="fa-solid fa-tv"></i>' : '<i class="fa-solid fa-bolt"></i>';
+            const h = healthMap[src.name];
+            const pill = (bg, fg, title) =>
+                `<span title="${title}" style="display:inline-flex;align-items:center;justify-content:center;width:28px;height:24px;margin:2px 4px 2px 0;font-size:12px;border-radius:8px;background:${bg};color:${fg};cursor:help;">${ico}</span>`;
+            if (!h || !h.online) {
+                return pill('#fef2f2', '#ef4444', `${src.name} (${src.ip}:${src.port}) · 离线`);
+            }
             if (!isZq) {
-                return `<span style="display:inline-flex;align-items:center;gap:4px;margin:2px 4px 2px 0;font-size:11px;padding:2px 8px;border-radius:12px;background:#ecfdf5;color:#10B981;">${src.name} · 在线</span>`;
+                return pill('#ecfdf5', '#10B981', `${src.name} (${src.ip}:${src.port}) · 腾龙在线`);
             }
             const dynId = (h.name_to_id || {})[normName(m.name)];
             const chs = h.channels || [];
             const hitId = dynId || (m.iptv_id && chs.includes(m.iptv_id) ? m.iptv_id : '');
             if (hitId) {
-                return `<span title="已匹配 ${hitId}" style="display:inline-flex;align-items:center;gap:4px;margin:2px 4px 2px 0;font-size:11px;padding:2px 8px;border-radius:12px;background:#ecfdf5;color:#10B981;">${src.name} · 在线</span>`;
+                return pill('#ecfdf5', '#10B981', `${src.name} (${src.ip}:${src.port}) · 在线 (${hitId})`);
             }
-            return `<span title="未找到对应频道，调度时将兜底 c1h" style="display:inline-flex;align-items:center;gap:4px;margin:2px 4px 2px 0;font-size:11px;padding:2px 8px;border-radius:12px;background:#fffbeb;color:#d97706;">${src.name} · 缺失</span>`;
+            return pill('#fffbeb', '#d97706', `${src.name} (${src.ip}:${src.port}) · 缺失此频道(兜底c1h)`);
         }).join('');
     }
 
