@@ -1182,6 +1182,33 @@ func refreshHealthOnce() {
 			if err == nil {
 				nh.Online = true
 				_ = conn.Close()
+				// 并发探测腾龙每个映射频道的 .m3u8 是否 200 在线
+				menus := dbListMenus()
+				var mu sync.Mutex
+				var wg sync.WaitGroup
+				sem := make(chan struct{}, 16)
+				for _, m := range menus {
+					if m.ID == "" {
+						continue
+					}
+					wg.Add(1)
+					go func(id string) {
+						defer wg.Done()
+						sem <- struct{}{}
+						defer func() { <-sem }()
+						u := fmt.Sprintf("http://%s:%s/%s.m3u8", s.IP, s.Port, id)
+						if resp, err := cl.Head(u); err == nil {
+							resp.Body.Close()
+							if resp.StatusCode == 200 {
+								mu.Lock()
+								nh.Channels[id] = true
+								nh.ChList = append(nh.ChList, id)
+								mu.Unlock()
+							}
+						}
+					}(m.ID)
+				}
+				wg.Wait()
 			}
 		}
 		next[s.Name] = nh
@@ -1246,6 +1273,9 @@ func canServe(s M3u8Source, name string) bool {
 	if arch == "zhuoquiptv" || arch == "zhuoqu" || arch == "iptv" {
 		_, ok := resolveNodeTargetID(s, name)
 		return ok
+	}
+	if len(nh.Channels) > 0 && !nh.Channels[name] {
+		return false
 	}
 	return true
 }

@@ -343,7 +343,11 @@
                 return pill('#fef2f2', '#ef4444', `${src.name} (${src.ip}:${src.port}) · 离线`);
             }
             if (!isZq) {
-                return pill('#ecfdf5', '#10B981', `${src.name} (${src.ip}:${src.port}) · 腾龙在线`);
+                const chs = h.channels || [];
+                if (!chs.length || chs.includes(m.id)) {
+                    return pill('#ecfdf5', '#10B981', `${src.name} (${src.ip}:${src.port}) · 腾龙在线`);
+                }
+                return pill('#fffbeb', '#d97706', `${src.name} (${src.ip}:${src.port}) · 腾龙离线/404 (${m.id}.m3u8)`);
             }
             const dynId = (h.name_to_id || {})[normName(m.name)];
             const chs = h.channels || [];
