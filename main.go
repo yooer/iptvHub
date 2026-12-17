@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"io/fs"
 	"log"
 	"math/rand"
@@ -24,9 +25,6 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
-	"go.mongodb.org/mongo-driver/bson"
-	"go.mongodb.org/mongo-driver/mongo"
-	"go.mongodb.org/mongo-driver/mongo/options"
 )
 
 // ProcessInfo 用于 PID 文件记录和状态回显
@@ -72,12 +70,13 @@ type M3u8Source struct {
 	Weight int    `bson:"weight" json:"weight"` // 权重 1-10
 }
 
-// MenuMapping 代表节目单 ID 到名称的映射
+// MenuMapping 代表节目单 ID 到名称及新 IPTV 频道 ID 的映射
 type MenuMapping struct {
-	ID     string `bson:"id" json:"id"`         // 节目 ID
-	Name   string `bson:"name" json:"name"`     // 节目名称
-	Sort   int    `bson:"sort" json:"sort"`     // 排序
-	Active bool   `bson:"active" json:"active"` // 开启状态
+	ID     string `bson:"id" json:"id"`           // 原始节目 ID（如 c1h）
+	Name   string `bson:"name" json:"name"`       // 节目名称
+	IptvID string `bson:"iptv_id" json:"iptv_id"` // 关联的新 IPTV 频道 ID（如 ch_822f911a）
+	Sort   int    `bson:"sort" json:"sort"`       // 排序
+	Active bool   `bson:"active" json:"active"`   // 开启状态
 }
 
 // Member 代表管理后台的用户
@@ -103,17 +102,12 @@ type Config struct {
 var (
 	globalConfig Config
 	dbConnected  bool
-	mongoClient  *mongo.Client // 全局 client 引用，便于重连时关闭旧连接
-
-	memberColl *mongo.Collection
-	apiColl    *mongo.Collection
-	m3u8Coll   *mongo.Collection
-	menuColl   *mongo.Collection
-	mtxColl    *mongo.Collection
+	dbPath       = "data/iptvhub.db"
 
 	// 内存缓存
 	cacheBackends []APIBackend
 	cacheSources  []M3u8Source
+	cacheMenuMap  = make(map[string]string) // 小写 source_id -> iptv_id
 	cacheLock     sync.RWMutex
 
 	// 内存鉴权存储 (Session with TTL)
@@ -157,142 +151,32 @@ func loadConfig() {
 	}
 }
 
-// loadCache 从数据库同步数据到内存缓存
+// loadCache 从 SQLite 同步数据到内存缓存
 func loadCache() {
-	if !dbConnected || apiColl == nil || m3u8Coll == nil {
+	if sqlDB == nil {
 		return
 	}
 	cacheLock.Lock()
 	defer cacheLock.Unlock()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	// 缓存后端代理集群
-	cursor, err := apiColl.Find(ctx, bson.M{})
-	if err == nil && cursor != nil {
-		var list []APIBackend
-		if err := cursor.All(ctx, &list); err == nil {
-			cacheBackends = list
+	cacheBackends = dbListAPIs()
+	cacheSources = dbListSources()
+	mlist := dbListMenus()
+	nm := make(map[string]string, len(mlist))
+	for _, m := range mlist {
+		if m.ID != "" && m.IptvID != "" {
+			nm[strings.ToLower(strings.TrimSpace(m.ID))] = strings.TrimSpace(m.IptvID)
 		}
-		cursor.Close(ctx)
 	}
+	cacheMenuMap = nm
 
-	// 缓存直播调度服务器
-	cursor, err = m3u8Coll.Find(ctx, bson.M{})
-	if err == nil && cursor != nil {
-		var list []M3u8Source
-		if err := cursor.All(ctx, &list); err == nil {
-			cacheSources = list
-		}
-		cursor.Close(ctx)
-	}
-
-	log.Printf("[缓存] 内存配置已同步 (代理节点: %d, 调度节点: %d)", len(cacheBackends), len(cacheSources))
+	log.Printf("[缓存] 内存配置已同步 (代理节点: %d, 调度节点: %d, ID映射: %d)", len(cacheBackends), len(cacheSources), len(cacheMenuMap))
 }
 
-// initDB 初始化 MongoDB 连接（支持热重连：先断开旧连接再重连）
 func initDB() {
-	// 断开旧连接（避免连接泄漏）
-	if mongoClient != nil {
-		disconnectCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		_ = mongoClient.Disconnect(disconnectCtx)
-		cancel()
-		mongoClient = nil
+	if err := initSQLite(dbPath); err != nil {
+		log.Printf("[错误] SQLite 初始化失败: %v", err)
 		dbConnected = false
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	client, err := mongo.Connect(ctx, options.Client().ApplyURI(globalConfig.MongoURI))
-	if err != nil {
-		log.Printf("[错误] MongoDB 连接初始化失败: %v", err)
-		dbConnected = false
-		return
-	}
-
-	// 探测连接
-	if err := client.Ping(ctx, nil); err != nil {
-		log.Printf("[错误] MongoDB 无法连通: %v", err)
-		dbConnected = false
-		return
-	}
-
-	mongoClient = client
-	dbConnected = true
-	db := client.Database(globalConfig.DBName)
-	memberColl = db.Collection("Members")
-	apiColl = db.Collection("proxy_api")
-	m3u8Coll = db.Collection("proxy_m3u8")
-	menuColl = db.Collection("proxy_menu")
-	mtxColl = db.Collection("mediamtx_nodes")
-
-	// 初始化加载缓存
-	loadCache()
-
-	// 确保数据库索引和默认管理员账号存在
-	ensureDatabaseDefaults()
-}
-
-// ensureDatabaseDefaults 确保数据库索引和默认管理员账号存在
-func ensureDatabaseDefaults() {
-	if !dbConnected || memberColl == nil {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	// 1. 创建唯一索引 (如果已存在则跳过)
-	uniqueOpt := options.Index().SetUnique(true)
-
-	// Members: mail 唯一
-	_, _ = memberColl.Indexes().CreateOne(ctx, mongo.IndexModel{
-		Keys:    bson.D{{Key: "mail", Value: 1}},
-		Options: uniqueOpt,
-	})
-
-	// proxy_api: ip 唯一
-	_, _ = apiColl.Indexes().CreateOne(ctx, mongo.IndexModel{
-		Keys:    bson.D{{Key: "ip", Value: 1}},
-		Options: uniqueOpt,
-	})
-
-	// proxy_m3u8: ip 唯一
-	_, _ = m3u8Coll.Indexes().CreateOne(ctx, mongo.IndexModel{
-		Keys:    bson.D{{Key: "ip", Value: 1}},
-		Options: uniqueOpt,
-	})
-
-	// proxy_menu: id 唯一
-	_, _ = menuColl.Indexes().CreateOne(ctx, mongo.IndexModel{
-		Keys:    bson.D{{Key: "id", Value: 1}},
-		Options: uniqueOpt,
-	})
-
-	// mediamtx_nodes: ip 唯一
-	_, _ = mtxColl.Indexes().CreateOne(ctx, mongo.IndexModel{
-		Keys:    bson.D{{Key: "ip", Value: 1}},
-		Options: uniqueOpt,
-	})
-
-	// 2. 检查并创建默认管理员
-	count, err := memberColl.CountDocuments(ctx, bson.M{})
-	if err == nil && count == 0 {
-		log.Println("[数据库] 检测到用户表为空，正在创建默认管理员账号...")
-		// 123456 的前端 MD5 为 e10adc3949ba59abbe56e057f20f883e
-		defaultPass := passwd("e10adc3949ba59abbe56e057f20f883e")
-		_, err = memberColl.InsertOne(ctx, Member{
-			Mail:     "admin@iptv.com",
-			Password: defaultPass,
-			Level:    100,
-			Name:     "管理员",
-		})
-		if err == nil {
-			log.Println("[数据库] 默认管理员创建成功: admin@iptv.com / 123456")
-		} else {
-			log.Printf("[数据库] 创建默认管理员失败: %v", err)
-		}
 	}
 }
 
@@ -395,7 +279,22 @@ func startSessionCleaner() {
 func main() {
 	cmd := flag.String("cmd", "run", "执行指令: start|stop|restart|status|help")
 	port := flag.String("port", "8081", "监听端口")
+	dbFlag := flag.String("db", "data/iptvhub.db", "SQLite 数据库路径")
+	importMongo := flag.String("import-mongo", "", "一次性从 MongoDB URI 导入数据到 SQLite 后退出")
 	flag.Parse()
+	dbPath = *dbFlag
+
+	if *importMongo != "" {
+		if err := initSQLite(dbPath); err != nil {
+			log.Fatalf("初始化 SQLite 失败: %v", err)
+		}
+		msg, err := importFromMongo(*importMongo, "cloud")
+		if err != nil {
+			log.Fatalf("MongoDB 导入失败: %v", err)
+		}
+		fmt.Println(msg)
+		return
+	}
 
 	pidFile := "server.pid"
 
@@ -613,11 +512,15 @@ func runServer(portStr string) {
 		var redirectURL string
 		// 统一转换为小写进行匹配，增强容错性
 		archType := strings.ToLower(source.Type)
-		
-		if archType == "mistserver" {
-			redirectURL = fmt.Sprintf("http://%s:%s/hls/%s/index.m3u8", source.IP, source.Port, name)
-		} else if archType == "mediamtx" {
-			redirectURL = fmt.Sprintf("http://%s:%s/%s/index.m3u8", source.IP, source.Port, name)
+
+		if archType == "zhuoquiptv" || archType == "zhuoqu" || archType == "iptv" {
+			targetID := name
+			cacheLock.RLock()
+			if mapped := cacheMenuMap[strings.ToLower(name)]; mapped != "" {
+				targetID = mapped
+			}
+			cacheLock.RUnlock()
+			redirectURL = fmt.Sprintf("http://%s:%s/hls/%s/index.m3u8", source.IP, source.Port, targetID)
 		} else {
 			// 默认为 TamronOS 格式
 			redirectURL = fmt.Sprintf("http://%s:%s/%s.m3u8", source.IP, source.Port, name)
@@ -773,14 +676,13 @@ func runServer(portStr string) {
 				c.JSON(200, gin.H{"status": false, "msg": "请求数据格式错误"})
 				return
 			}
-			if !dbConnected {
+			if !dbConnected || sqlDB == nil {
 				c.JSON(200, gin.H{"status": false, "msg": "数据库连接异常，请检查配置"})
 				return
 			}
-			var m Member
-			err := memberColl.FindOne(context.TODO(), bson.M{"mail": d.Mail}).Decode(&m)
+			m, ok := dbFindMember(d.Mail)
 			inputPass := passwd(d.Password)
-			if err != nil || m.Password != inputPass || m.Level != 100 {
+			if !ok || m.Password != inputPass || m.Level != 100 {
 				c.JSON(200, gin.H{"status": false, "msg": "账号、密码错误或权限不足"})
 				return
 			}
@@ -902,30 +804,27 @@ func runServer(portStr string) {
 
 				// 接口代理
 				biz.GET("/backends", func(c *gin.Context) {
-					cursor, _ := apiColl.Find(context.TODO(), bson.M{})
-					list := []APIBackend{}
-					cursor.All(context.TODO(), &list)
-					c.JSON(200, list)
+					c.JSON(200, dbListAPIs())
 				})
 				biz.POST("/backends", func(c *gin.Context) {
 					var b APIBackend
 					c.ShouldBindJSON(&b)
 
-					// IP 唯一性校验：检查是否存在相同 IP 但不同名称的节点
-					var existing APIBackend
-					err := apiColl.FindOne(context.TODO(), bson.M{
-						"ip":   b.IP,
-						"name": bson.M{"$ne": b.Name}, // 排除自身（允许更新自己的其他属性）
-					}).Decode(&existing)
-					if err == nil {
-						// 找到了重复 IP 的其他节点
-						c.JSON(200, gin.H{"status": false, "msg": fmt.Sprintf("IP 地址 %s 已被节点 [%s] 使用，不可重复", b.IP, existing.Name)})
-						return
+					for _, ex := range dbListAPIs() {
+						if ex.IP == b.IP && ex.Name != b.Name {
+							c.JSON(200, gin.H{"status": false, "msg": fmt.Sprintf("IP 地址 %s 已被节点 [%s] 使用，不可重复", b.IP, ex.Name)})
+							return
+						}
 					}
 
-					apiColl.UpdateOne(context.TODO(), bson.M{"name": b.Name}, bson.M{"$set": b}, options.Update().SetUpsert(true))
+					_ = dbUpsertAPI(b)
 					if b.Active {
-						apiColl.UpdateMany(context.TODO(), bson.M{"name": bson.M{"$ne": b.Name}}, bson.M{"$set": bson.M{"active": false}})
+						for _, ex := range dbListAPIs() {
+							if ex.Name != b.Name && ex.Active {
+								ex.Active = false
+								_ = dbUpsertAPI(ex)
+							}
+						}
 					}
 					loadCache()
 					c.JSON(200, gin.H{"status": true})
@@ -933,10 +832,7 @@ func runServer(portStr string) {
 
 				// --- 用户管理 API ---
 				biz.GET("/users", func(c *gin.Context) {
-					cursor, _ := memberColl.Find(context.TODO(), bson.M{})
-					var list []Member
-					cursor.All(context.TODO(), &list)
-					// 脱敏处理
+					list := dbListMembers()
 					for i := range list {
 						list[i].Password = "******"
 					}
@@ -954,19 +850,15 @@ func runServer(portStr string) {
 						c.JSON(200, gin.H{"status": false, "msg": "参数错误"})
 						return
 					}
-					update := bson.M{
-						"name":  m.Name,
-						"level": m.Level,
+					existing, ok := dbFindMember(m.Mail)
+					mem := Member{Mail: m.Mail, Name: m.Name, Level: m.Level}
+					if ok {
+						mem.Password = existing.Password
 					}
 					if m.Password != "" && m.Password != "******" {
-						update["password"] = passwd(m.Password)
+						mem.Password = passwd(m.Password)
 					}
-					_, err := memberColl.UpdateOne(context.TODO(),
-						bson.M{"mail": m.Mail},
-						bson.M{"$set": update},
-						options.Update().SetUpsert(true),
-					)
-					if err != nil {
+					if err := dbUpsertMember(mem); err != nil {
 						c.JSON(200, gin.H{"status": false, "msg": "保存失败"})
 					} else {
 						c.JSON(200, gin.H{"status": true, "msg": "保存成功"})
@@ -978,13 +870,11 @@ func runServer(portStr string) {
 						Mail string `json:"mail"`
 					}
 					c.ShouldBindJSON(&d)
-					count, _ := memberColl.CountDocuments(context.TODO(), bson.M{})
-					if count <= 1 {
+					if len(dbListMembers()) <= 1 {
 						c.JSON(200, gin.H{"status": false, "msg": "系统中必须至少保留一个账号"})
 						return
 					}
-					_, err := memberColl.DeleteOne(context.TODO(), bson.M{"mail": d.Mail})
-					if err != nil {
+					if err := dbDeleteMember(d.Mail); err != nil {
 						c.JSON(200, gin.H{"status": false, "msg": "删除失败"})
 					} else {
 						c.JSON(200, gin.H{"status": true, "msg": "删除成功"})
@@ -992,64 +882,58 @@ func runServer(portStr string) {
 				})
 				biz.DELETE("/backends", func(c *gin.Context) {
 					name := c.Query("name")
-					// 强制检查：活动节点不允许删除
-					var check APIBackend
-					apiColl.FindOne(context.TODO(), bson.M{"name": name}).Decode(&check)
-					if check.Active {
-						c.JSON(200, gin.H{"status": false, "msg": "该节点处于活动状态，请先激活其他节点后再删除"})
-						return
+					for _, ex := range dbListAPIs() {
+						if ex.Name == name && ex.Active {
+							c.JSON(200, gin.H{"status": false, "msg": "该节点处于活动状态，请先激活其他节点后再删除"})
+							return
+						}
 					}
-					apiColl.DeleteOne(context.TODO(), bson.M{"name": name})
+					_ = dbDeleteAPI(name)
 					loadCache()
 					c.JSON(200, gin.H{"status": true})
 				})
 
 				// 直播调度
 				biz.GET("/sources", func(c *gin.Context) {
-					cursor, _ := m3u8Coll.Find(context.TODO(), bson.M{})
-					list := []M3u8Source{}
-					cursor.All(context.TODO(), &list)
-					c.JSON(200, list)
+					c.JSON(200, dbListSources())
 				})
 				biz.POST("/sources", func(c *gin.Context) {
 					var s M3u8Source
 					c.ShouldBindJSON(&s)
-					m3u8Coll.UpdateOne(context.TODO(), bson.M{"name": s.Name}, bson.M{"$set": s}, options.Update().SetUpsert(true))
+					_ = dbUpsertSource(s)
 					loadCache()
 					c.JSON(200, gin.H{"status": true})
 				})
 				biz.DELETE("/sources", func(c *gin.Context) {
 					name := c.Query("name")
-					m3u8Coll.DeleteOne(context.TODO(), bson.M{"name": name})
+					_ = dbDeleteSource(name)
 					loadCache()
 					c.JSON(200, gin.H{"status": true})
 				})
 
 				// 节目映射
 				biz.GET("/menu", func(c *gin.Context) {
-					cursor, _ := menuColl.Find(context.TODO(), bson.M{}, options.Find().SetSort(bson.M{"sort": 1}))
-					var list []MenuMapping
-					cursor.All(context.TODO(), &list)
-					c.JSON(200, list)
+					c.JSON(200, dbListMenus())
 				})
 				biz.POST("/menu", func(c *gin.Context) {
 					var list []MenuMapping
 					c.ShouldBindJSON(&list)
 					for _, m := range list {
-						menuColl.UpdateOne(context.TODO(), bson.M{"id": m.ID}, bson.M{"$set": m}, options.Update().SetUpsert(true))
+						_ = dbUpsertMenu(m)
 					}
 					loadCache()
 					c.JSON(200, gin.H{"status": true})
 				})
 				biz.DELETE("/menu", func(c *gin.Context) {
 					id := c.Query("id")
-					menuColl.DeleteOne(context.TODO(), bson.M{"id": id})
+					_ = dbDeleteMenu(id)
 					loadCache()
 					c.JSON(200, gin.H{"status": true})
 				})
+				biz.POST("/menu/sync", handleSyncMenuIPTV)
 
 				// MediaMTX 路由注册
-				RegisterMediaMTXRoutes(biz, mtxColl)
+				RegisterMediaMTXRoutes(biz)
 			}
 		}
 	}
@@ -1098,3 +982,115 @@ func getBtnActive(current, target string) string {
 	return ""
 }
 
+
+func normChannelName(s string) string {
+	s = strings.ToUpper(strings.TrimSpace(s))
+	s = strings.NewReplacer("-", "", "_", "", " ", "", "频道", "", "高清", "").Replace(s)
+	aliases := map[string]string{
+		"BTV冬奥纪实": "北京纪实",
+		"北京纪实科教": "北京纪实",
+		"中国教育1":   "中国教育1",
+		"河南法制":    "河南法治",
+		"河南新农村":   "河南乡村",
+		"梨园":      "河南梨园",
+		"武术":      "武术世界",
+		"茶":       "中国天气",
+		"郑州时政":    "郑州新闻综合",
+		"鹤壁综合":    "鹤壁新闻综合",
+		"济源综合":    "济源新闻综合",
+		"南阳新闻":    "南阳新闻综合",
+		"山东教育卫视":  "山东教育",
+		"CCTV5PLUS": "CCTV5+",
+	}
+	if a, ok := aliases[s]; ok {
+		return a
+	}
+	return s
+}
+
+func handleSyncMenuIPTV(c *gin.Context) {
+	if !dbConnected || sqlDB == nil {
+		c.JSON(500, gin.H{"status": false, "msg": "数据库未连接"})
+		return
+	}
+	var body struct {
+		URL string `json:"url"`
+	}
+	_ = c.ShouldBindJSON(&body)
+	baseURL := strings.TrimRight(strings.TrimSpace(body.URL), "/")
+	if baseURL == "" {
+		cacheLock.RLock()
+		for _, s := range cacheSources {
+			t := strings.ToLower(s.Type)
+			if t == "zhuoquiptv" || t == "zhuoqu" || t == "iptv" {
+				baseURL = fmt.Sprintf("http://%s:%s", s.IP, s.Port)
+				break
+			}
+		}
+		cacheLock.RUnlock()
+	}
+	if baseURL == "" {
+		c.JSON(400, gin.H{"status": false, "msg": "请先添加桌趣 IPTV 调度节点或手动输入地址"})
+		return
+	}
+	if !strings.HasPrefix(baseURL, "http://") && !strings.HasPrefix(baseURL, "https://") {
+		baseURL = "http://" + baseURL
+	}
+
+	client := &http.Client{Timeout: 10 * time.Second}
+	resp, err := client.Get(baseURL + "/playlist.m3u?type=hls")
+	if err != nil {
+		c.JSON(502, gin.H{"status": false, "msg": "请求 IPTV 节点失败: " + err.Error()})
+		return
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		c.JSON(502, gin.H{"status": false, "msg": "读取播放列表失败: " + err.Error()})
+		return
+	}
+
+	nameToID := make(map[string]string)
+	lines := strings.Split(string(raw), "\n")
+	var curName string
+	for _, line := range lines {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "#EXTINF:") {
+			if idx := strings.LastIndex(line, ","); idx >= 0 {
+				curName = strings.TrimSpace(line[idx+1:])
+			}
+			continue
+		}
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if curName != "" {
+			if idx := strings.Index(line, "/hls/"); idx >= 0 {
+				rest := line[idx+5:]
+				if slash := strings.Index(rest, "/"); slash > 0 {
+					chID := rest[:slash]
+					key := normChannelName(curName)
+					if _, exists := nameToID[key]; !exists {
+						nameToID[key] = chID
+					}
+				}
+			}
+			curName = ""
+		}
+	}
+
+	list := dbListMenus()
+
+	matched := 0
+	var unmatched []string
+	for _, m := range list {
+		if chID, ok := nameToID[normChannelName(m.Name)]; ok {
+			_ = dbUpdateMenuIptvID(m.ID, chID)
+			matched++
+		} else {
+			unmatched = append(unmatched, m.Name)
+		}
+	}
+	loadCache()
+	c.JSON(200, gin.H{"status": true, "matched": matched, "total": len(list), "parsed": len(nameToID), "unmatched": unmatched})
+}

@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	_ "embed"
 	"fmt"
 	"io"
@@ -11,9 +10,6 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"go.mongodb.org/mongo-driver/bson"
-	"go.mongodb.org/mongo-driver/mongo"
-	"go.mongodb.org/mongo-driver/mongo/options"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -43,13 +39,11 @@ type MediaMTXNode struct {
 var installLogs sync.Map // map[string]chan string
 
 // RegisterMediaMTXRoutes 注册 MediaMTX 相关的所有路由
-func RegisterMediaMTXRoutes(biz *gin.RouterGroup, mtxColl *mongo.Collection) {
+func RegisterMediaMTXRoutes(biz *gin.RouterGroup) {
 
 	// 1. 节点列表获取
 	biz.GET("/mtx-nodes", func(c *gin.Context) {
-		cursor, _ := mtxColl.Find(context.TODO(), bson.M{})
-		var list []MediaMTXNode
-		cursor.All(context.TODO(), &list)
+		list := dbListMtxNodes()
 		for i := range list {
 			if list[i].SSHPass != "" {
 				list[i].SSHPass = "******"
@@ -66,12 +60,11 @@ func RegisterMediaMTXRoutes(biz *gin.RouterGroup, mtxColl *mongo.Collection) {
 			return
 		}
 		if n.SSHPass == "******" {
-			var old MediaMTXNode
-			mtxColl.FindOne(context.TODO(), bson.M{"ip": n.IP}).Decode(&old)
-			n.SSHPass = old.SSHPass
+			if old, ok := dbFindMtxNode(n.IP); ok {
+				n.SSHPass = old.SSHPass
+			}
 		}
-		_, err := mtxColl.UpdateOne(context.TODO(), bson.M{"ip": n.IP}, bson.M{"$set": n}, options.Update().SetUpsert(true))
-		if err != nil {
+		if err := dbUpsertMtxNode(n); err != nil {
 			c.JSON(200, gin.H{"status": false, "msg": "保存失败"})
 		} else {
 			c.JSON(200, gin.H{"status": true})
@@ -81,8 +74,7 @@ func RegisterMediaMTXRoutes(biz *gin.RouterGroup, mtxColl *mongo.Collection) {
 	// 3. 节点删除
 	biz.DELETE("/mtx-nodes", func(c *gin.Context) {
 		ip := c.Query("ip")
-		_, err := mtxColl.DeleteOne(context.TODO(), bson.M{"ip": ip})
-		if err != nil {
+		if err := dbDeleteMtxNode(ip); err != nil {
 			c.JSON(200, gin.H{"status": false, "msg": "删除失败"})
 		} else {
 			c.JSON(200, gin.H{"status": true})
@@ -92,9 +84,8 @@ func RegisterMediaMTXRoutes(biz *gin.RouterGroup, mtxColl *mongo.Collection) {
 	// 4. 远程安装 (带 SSE 日志)
 	biz.POST("/mtx-install", func(c *gin.Context) {
 		ip := c.Query("ip")
-		var n MediaMTXNode
 		var latestTag string = "v1.18.1" // 默认占位符
-		mtxColl.FindOne(context.TODO(), bson.M{"ip": ip}).Decode(&n)
+		n, _ := dbFindMtxNode(ip)
 
 		go func() {
 			var err error
@@ -102,7 +93,7 @@ func RegisterMediaMTXRoutes(biz *gin.RouterGroup, mtxColl *mongo.Collection) {
 			var confYaml, svc string
 			var runWithLog func(string, string) error
 
-			mtxColl.UpdateOne(context.TODO(), bson.M{"ip": ip}, bson.M{"$set": bson.M{"status": 1}})
+			dbSetMtxStatus(ip, 1, "")
 			ch := make(chan string, 100)
 			installLogs.Store(ip, ch)
 			defer installLogs.Delete(ip)
@@ -206,7 +197,7 @@ func RegisterMediaMTXRoutes(biz *gin.RouterGroup, mtxColl *mongo.Collection) {
 			`, n.SSHPass, latestTag, latestTag, latestTag, latestTag, n.SSHPass))
 			if err != nil {
 				logToFE("!!! 下载安装失败: " + err.Error())
-				mtxColl.UpdateOne(context.TODO(), bson.M{"ip": ip}, bson.M{"$set": bson.M{"status": 3}})
+				dbSetMtxStatus(ip, 3, "")
 				goto END
 			}
 
@@ -325,7 +316,7 @@ WantedBy=multi-user.target
 			if err != nil {
 				finalStatus = 3
 			}
-			mtxColl.UpdateOne(context.TODO(), bson.M{"ip": ip}, bson.M{"$set": bson.M{"status": finalStatus, "version": latestTag}})
+			dbSetMtxStatus(ip, finalStatus, latestTag)
 			time.Sleep(2 * time.Second)
 		}()
 		c.JSON(200, gin.H{"status": true, "msg": "安装任务已下发"})
@@ -355,8 +346,7 @@ WantedBy=multi-user.target
 	// 6. 服务控制
 	biz.POST("/mtx-control", func(c *gin.Context) {
 		ip, action := c.Query("ip"), c.Query("action")
-		var n MediaMTXNode
-		mtxColl.FindOne(context.TODO(), bson.M{"ip": ip}).Decode(&n)
+		n, _ := dbFindMtxNode(ip)
 		host := fmt.Sprintf("%s:%s", n.IP, n.SSHPort)
 		if n.SSHPort == "" {
 			host = n.IP + ":22"
@@ -438,7 +428,7 @@ WantedBy=multi-user.target
 				err = runWithLog("校验残留情况", "ls -d /opt/mediamtx 2>&1 || echo 'CONFIRMED: Directory is gone.'")
 
 				logToFE("\n>>> 恭喜！MediaMTX 与伴随快照服务已从服务器彻底卸载并清理完毕！\n")
-				mtxColl.UpdateOne(context.TODO(), bson.M{"ip": ip}, bson.M{"$set": bson.M{"status": 0}})
+				dbSetMtxStatus(ip, 0, "")
 				time.Sleep(2 * time.Second)
 			}()
 			c.JSON(200, gin.H{"status": true, "msg": "卸载任务已启动"})
@@ -457,7 +447,7 @@ WantedBy=multi-user.target
 			c.JSON(200, gin.H{"status": false, "msg": "操作失败"})
 		} else {
 			if action == "uninstall" {
-				mtxColl.UpdateOne(context.TODO(), bson.M{"ip": ip}, bson.M{"$set": bson.M{"status": 0}})
+				dbSetMtxStatus(ip, 0, "")
 			}
 			c.JSON(200, gin.H{"status": true})
 		}
@@ -466,8 +456,7 @@ WantedBy=multi-user.target
 	// 7. API 代理
 	biz.Any("/mtx-proxy/:ip/*action", func(c *gin.Context) {
 		ip, action := c.Param("ip"), c.Param("action")
-		var n MediaMTXNode
-		mtxColl.FindOne(context.TODO(), bson.M{"ip": ip}).Decode(&n)
+		n, _ := dbFindMtxNode(ip)
 		targetURL := fmt.Sprintf("http://%s:%s/v3%s", n.IP, n.APIPort, action)
 		if c.Request.URL.RawQuery != "" {
 			targetURL += "?" + c.Request.URL.RawQuery
@@ -500,8 +489,7 @@ WantedBy=multi-user.target
 	// 8. 截图控制与静态出图代理
 	biz.Any("/mtx-snap/:ip/*action", func(c *gin.Context) {
 		ip, action := c.Param("ip"), c.Param("action")
-		var n MediaMTXNode
-		mtxColl.FindOne(context.TODO(), bson.M{"ip": ip}).Decode(&n)
+		n, _ := dbFindMtxNode(ip)
 
 		targetURL := fmt.Sprintf("http://%s:9996%s", n.IP, action)
 		if c.Request.URL.RawQuery != "" {

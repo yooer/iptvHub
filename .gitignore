@@ -5,9 +5,13 @@ api-proxy
 main
 main.exe
 
-# Configs
+# Configs & Data
 config.ini
 *.env
+data/
+*.db
+*.db-wal
+*.db-shm
 
 # Logs and runtime
 *.log

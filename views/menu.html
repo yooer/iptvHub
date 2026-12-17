@@ -116,6 +116,7 @@
             <p>维护频道 ID 与播放地址的映射关系，支持批量导入与节目单生成</p>
         </div>
         <div class="header-actions">
+            <button class="btn-outline" onclick="syncIPTV()"><i class="fa-solid fa-arrows-rotate" style="margin-right:6px;"></i>自动关联 IPTV</button>
             <button class="btn-outline" onclick="openExport()"><i class="fa-solid fa-file-export" style="margin-right:6px;"></i>生成节目单</button>
             <button class="btn-primary" onclick="openImport()"><i class="fa-solid fa-file-import" style="margin-right:6px;"></i>批量导入</button>
         </div>
@@ -137,12 +138,13 @@
                         <th style="width:80px;">排序</th>
                         <th>频道 ID</th>
                         <th>频道名称</th>
+                        <th>关联 IPTV ID</th>
                         <th class="center">状态</th>
                         <th class="center">操作</th>
                     </tr>
                 </thead>
                 <tbody id="menu_list">
-                    <tr><td colspan="5" style="text-align:center;color:#94a3b8;padding:40px;">加载中...</td></tr>
+                    <tr><td colspan="6" style="text-align:center;color:#94a3b8;padding:40px;">加载中...</td></tr>
                 </tbody>
             </table>
         </div>
@@ -177,6 +179,13 @@
                 <div class="form-input-col">
                     <input type="text" id="new_name" class="input-field" placeholder="例如：央视一套">
                     <p class="form-hint">频道显示的友好名称</p>
+                </div>
+            </div>
+            <div class="form-row">
+                <div class="form-label-col"><label class="form-label">关联 IPTV ID:</label></div>
+                <div class="form-input-col">
+                    <input type="text" id="new_iptv_id" class="input-field" placeholder="例如：ch_822f911a（可选）">
+                    <p class="form-hint">调度到桌趣 IPTV 时自动映射到该频道 ID</p>
                 </div>
             </div>
             <div class="form-footer">
@@ -253,7 +262,7 @@
         document.getElementById('list_count').innerText = `共 ${menuList.length} 个频道`;
         const tbody = document.getElementById('menu_list');
         if (!menuList.length) {
-            tbody.innerHTML = '<tr><td colspan="5" style="text-align:center;color:#94a3b8;padding:40px;">暂无映射，请在下方添加或批量导入</td></tr>';
+            tbody.innerHTML = '<tr><td colspan="6" style="text-align:center;color:#94a3b8;padding:40px;">暂无映射，请在下方添加或批量导入</td></tr>';
             return;
         }
         tbody.innerHTML = menuList.map((m, i) => `
@@ -261,6 +270,7 @@
                 <td><span class="sort-num">${m.sort}</span></td>
                 <td><span class="ch-id">${m.id}</span></td>
                 <td><span class="ch-name">${m.name}</span></td>
+                <td><input type="text" class="input-field" style="padding:5px 10px;font-size:12px;font-family:monospace;max-width:160px;" value="${m.iptv_id || ''}" placeholder="未关联" onchange="updateIptvId(${i}, this.value)"></td>
                 <td class="td-center">
                     <label class="toggle">
                         <input type="checkbox" ${m.active ? 'checked' : ''} onchange="toggleActive(${i})">
@@ -293,8 +303,39 @@
         const id   = document.getElementById('new_id').value.trim();
         const sort = parseInt(document.getElementById('new_sort').value) || 0;
         const name = document.getElementById('new_name').value.trim();
+        const iptv_id = document.getElementById('new_iptv_id').value.trim();
         if (!id || !name) { showError('频道 ID 和名称不能为空'); return; }
-        apiReq('/dash/biz/menu', 'POST', [{ id, sort, name, active: true }]);
+        apiReq('/dash/biz/menu', 'POST', [{ id, sort, name, iptv_id, active: true }]);
+    }
+
+    function updateIptvId(i, val) {
+        apiReq('/dash/biz/menu', 'POST', [{ ...menuList[i], iptv_id: val.trim() }]);
+    }
+
+    async function syncIPTV() {
+        const { value: url, isConfirmed } = await Swal.fire({
+            title: '自动关联 IPTV 频道 ID',
+            input: 'text',
+            inputLabel: '输入桌趣 IPTV 节点地址（留空则自动使用已配置的桌趣 IPTV 调度节点）',
+            inputPlaceholder: 'http://10.239.112.163:5678',
+            showCancelButton: true,
+            confirmButtonColor: '#10B981',
+            confirmButtonText: '开始关联',
+            cancelButtonText: '取消'
+        });
+        if (!isConfirmed) return;
+        const res = await fetch('/dash/biz/menu/sync', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'dreamId': localStorage.getItem('dreamId') },
+            body: JSON.stringify({ url: (url || '').trim() })
+        });
+        const r = await res.json();
+        if (r.status) {
+            Swal.fire({ icon: 'success', title: '关联完成', text: `成功匹配 ${r.matched} / ${r.total} 个频道（节点共 ${r.parsed} 个频道）`, confirmButtonColor: '#10B981' });
+            init();
+        } else {
+            showError(r.msg || '自动关联失败');
+        }
     }
 
     function toggleActive(i) {
@@ -318,7 +359,7 @@
         const list = [];
         text.split('\n').forEach(line => {
             const p = line.split(',');
-            if (p.length >= 3) list.push({ id: p[0].trim(), sort: parseInt(p[1].trim()) || 0, name: p[2].trim(), active: true });
+            if (p.length >= 3) list.push({ id: p[0].trim(), sort: parseInt(p[1].trim()) || 0, name: p[2].trim(), iptv_id: (p[3] || '').trim(), active: true });
         });
         if (!list.length) { showError('没有解析到有效数据，请检查格式'); return; }
         apiReq('/dash/biz/menu', 'POST', list).then(ok => { if (ok) closeImport(); });
