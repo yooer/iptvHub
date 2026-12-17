@@ -116,7 +116,7 @@
             <p>维护频道 ID 与播放地址的映射关系，支持批量导入与节目单生成</p>
         </div>
         <div class="header-actions">
-            <button class="btn-outline" onclick="syncIPTV()"><i class="fa-solid fa-arrows-rotate" style="margin-right:6px;"></i>自动关联 IPTV</button>
+            <button class="btn-outline" onclick="init()"><i class="fa-solid fa-rotate" style="margin-right:6px;"></i>刷新状态</button>
             <button class="btn-outline" onclick="openExport()"><i class="fa-solid fa-file-export" style="margin-right:6px;"></i>生成节目单</button>
             <button class="btn-primary" onclick="openImport()"><i class="fa-solid fa-file-import" style="margin-right:6px;"></i>批量导入</button>
         </div>
@@ -141,7 +141,7 @@
                         <th style="width:80px;">排序</th>
                         <th>频道 ID</th>
                         <th>频道名称</th>
-                        <th>关联 IPTV ID</th>
+                        <th>各节点在线状态</th>
                         <th class="center">状态</th>
                         <th class="center">操作</th>
                     </tr>
@@ -329,22 +329,27 @@
         return a[s] || s;
     }
 
-    function nodeBadge(m) {
-        const nodeName = document.getElementById('node_filter').value;
-        if (!nodeName) return '';
-        const src = sourceList.find(s => s.name === nodeName);
-        if (!src) return '';
-        const h = healthMap[nodeName];
-        if (!h || !h.online) return '<span style="margin-left:8px;font-size:11px;padding:2px 8px;border-radius:12px;background:#fef2f2;color:#ef4444;">节点离线</span>';
-        const isZq = ['zhuoquiptv', 'zhuoqu', 'iptv'].includes((src.type || '').toLowerCase());
-        if (!isZq) return '<span style="margin-left:8px;font-size:11px;padding:2px 8px;border-radius:12px;background:#ecfdf5;color:#10B981;">腾龙在线</span>';
-        const chs = h.channels || [];
-        const dynId = (h.name_to_id || {})[normName(m.name)];
-        const hitId = dynId || (m.iptv_id && chs.includes(m.iptv_id) ? m.iptv_id : '');
-        if (hitId) {
-            return `<span style="margin-left:8px;font-size:11px;padding:2px 8px;border-radius:12px;background:#ecfdf5;color:#10B981;">有源在线 (${hitId})</span>`;
-        }
-        return '<span style="margin-left:8px;font-size:11px;padding:2px 8px;border-radius:12px;background:#fffbeb;color:#d97706;">缺失(兜底c1h)</span>';
+    function nodeStatusPills(m) {
+        const filterNode = document.getElementById('node_filter').value;
+        const list = filterNode ? sourceList.filter(s => s.name === filterNode) : sourceList.filter(s => s.active);
+        if (!list.length) return '<span style="font-size:12px;color:#94a3b8;">暂无启用节点</span>';
+        return list.map(src => {
+            const h = healthMap[src.name];
+            if (!h || !h.online) {
+                return `<span style="display:inline-flex;align-items:center;gap:4px;margin:2px 4px 2px 0;font-size:11px;padding:2px 8px;border-radius:12px;background:#fef2f2;color:#ef4444;">${src.name} · 离线</span>`;
+            }
+            const isZq = ['zhuoquiptv', 'zhuoqu', 'iptv'].includes((src.type || '').toLowerCase());
+            if (!isZq) {
+                return `<span style="display:inline-flex;align-items:center;gap:4px;margin:2px 4px 2px 0;font-size:11px;padding:2px 8px;border-radius:12px;background:#ecfdf5;color:#10B981;">${src.name} · 在线</span>`;
+            }
+            const dynId = (h.name_to_id || {})[normName(m.name)];
+            const chs = h.channels || [];
+            const hitId = dynId || (m.iptv_id && chs.includes(m.iptv_id) ? m.iptv_id : '');
+            if (hitId) {
+                return `<span title="已匹配 ${hitId}" style="display:inline-flex;align-items:center;gap:4px;margin:2px 4px 2px 0;font-size:11px;padding:2px 8px;border-radius:12px;background:#ecfdf5;color:#10B981;">${src.name} · 在线</span>`;
+            }
+            return `<span title="未找到对应频道，调度时将兜底 c1h" style="display:inline-flex;align-items:center;gap:4px;margin:2px 4px 2px 0;font-size:11px;padding:2px 8px;border-radius:12px;background:#fffbeb;color:#d97706;">${src.name} · 缺失</span>`;
+        }).join('');
     }
 
     function render() {
@@ -358,8 +363,8 @@
             <tr>
                 <td><span class="sort-num">${m.sort}</span></td>
                 <td><span class="ch-id">${m.id}</span></td>
-                <td><span class="ch-name">${m.name}</span>${nodeBadge(m)}</td>
-                <td><input type="text" class="input-field" style="padding:5px 10px;font-size:12px;font-family:monospace;max-width:160px;" value="${m.iptv_id || ''}" placeholder="未关联" onchange="updateIptvId(${i}, this.value)"></td>
+                <td><span class="ch-name">${m.name}</span></td>
+                <td><div style="display:flex;flex-wrap:wrap;align-items:center;">${nodeStatusPills(m)}</div></td>
                 <td class="td-center">
                     <label class="toggle">
                         <input type="checkbox" ${m.active ? 'checked' : ''} onchange="toggleActive(${i})">
