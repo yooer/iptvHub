@@ -323,6 +323,12 @@
         if (v) document.getElementById('sync_url').value = v;
     }
 
+    function normName(s) {
+        s = (s || '').toUpperCase().trim().replace(/[-_\s]|频道|高清/g, '');
+        const a = { 'BTV冬奥纪实':'北京纪实','北京纪实科教':'北京纪实','中国教育1':'中国教育1','河南法制':'河南法治','河南新农村':'河南乡村','梨园':'河南梨园','武术':'武术世界','茶':'中国天气','郑州时政':'郑州新闻综合','鹤壁综合':'鹤壁新闻综合','济源综合':'济源新闻综合','南阳新闻':'南阳新闻综合','山东教育卫视':'山东教育','CCTV5PLUS':'CCTV5+' };
+        return a[s] || s;
+    }
+
     function nodeBadge(m) {
         const nodeName = document.getElementById('node_filter').value;
         if (!nodeName) return '';
@@ -333,8 +339,10 @@
         const isZq = ['zhuoquiptv', 'zhuoqu', 'iptv'].includes((src.type || '').toLowerCase());
         if (!isZq) return '<span style="margin-left:8px;font-size:11px;padding:2px 8px;border-radius:12px;background:#ecfdf5;color:#10B981;">腾龙在线</span>';
         const chs = h.channels || [];
-        if (m.iptv_id && chs.includes(m.iptv_id)) {
-            return '<span style="margin-left:8px;font-size:11px;padding:2px 8px;border-radius:12px;background:#ecfdf5;color:#10B981;">有源在线</span>';
+        const dynId = (h.name_to_id || {})[normName(m.name)];
+        const hitId = dynId || (m.iptv_id && chs.includes(m.iptv_id) ? m.iptv_id : '');
+        if (hitId) {
+            return `<span style="margin-left:8px;font-size:11px;padding:2px 8px;border-radius:12px;background:#ecfdf5;color:#10B981;">有源在线 (${hitId})</span>`;
         }
         return '<span style="margin-left:8px;font-size:11px;padding:2px 8px;border-radius:12px;background:#fffbeb;color:#d97706;">缺失(兜底c1h)</span>';
     }

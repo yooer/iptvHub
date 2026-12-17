@@ -105,10 +105,11 @@ var (
 	dbPath       = "data/iptvhub.db"
 
 	// 内存缓存
-	cacheBackends []APIBackend
-	cacheSources  []M3u8Source
-	cacheMenuMap  = make(map[string]string) // 小写 source_id -> iptv_id
-	cacheLock     sync.RWMutex
+	cacheBackends  []APIBackend
+	cacheSources   []M3u8Source
+	cacheMenuMap   = make(map[string]string) // 小写 source_id -> 手动 iptv_id
+	cacheMenuNames = make(map[string]string) // 小写 source_id -> 规范化频道名
+	cacheLock      sync.RWMutex
 
 	// 内存鉴权存储 (Session with TTL)
 	sessions = make(map[string]SessionInfo) // key: dreamId, value: SessionInfo
@@ -163,12 +164,21 @@ func loadCache() {
 	cacheSources = dbListSources()
 	mlist := dbListMenus()
 	nm := make(map[string]string, len(mlist))
+	nn := make(map[string]string, len(mlist))
 	for _, m := range mlist {
-		if m.ID != "" && m.IptvID != "" {
-			nm[strings.ToLower(strings.TrimSpace(m.ID))] = strings.TrimSpace(m.IptvID)
+		k := strings.ToLower(strings.TrimSpace(m.ID))
+		if k == "" {
+			continue
+		}
+		if m.IptvID != "" {
+			nm[k] = strings.TrimSpace(m.IptvID)
+		}
+		if m.Name != "" {
+			nn[k] = normChannelName(m.Name)
 		}
 	}
 	cacheMenuMap = nm
+	cacheMenuNames = nn
 
 	log.Printf("[缓存] 内存配置已同步 (代理节点: %d, 调度节点: %d, ID映射: %d)", len(cacheBackends), len(cacheSources), len(cacheMenuMap))
 }
@@ -1089,10 +1099,11 @@ func handleSyncMenuIPTV(c *gin.Context) {
 }
 
 type nodeHealth struct {
-	Online    bool            `json:"online"`
-	Channels  map[string]bool `json:"-"`
-	ChList    []string        `json:"channels,omitempty"`
-	CheckedAt int64           `json:"checked_at"`
+	Online    bool              `json:"online"`
+	Channels  map[string]bool   `json:"-"`
+	NameToID  map[string]string `json:"name_to_id,omitempty"` // 规范化频道名 -> 该节点自己的 ch_xxxxxxxx
+	ChList    []string          `json:"channels,omitempty"`
+	CheckedAt int64             `json:"checked_at"`
 }
 
 var (
@@ -1122,7 +1133,7 @@ func refreshHealthOnce() {
 		if !s.Active {
 			continue
 		}
-		nh := nodeHealth{Channels: make(map[string]bool), CheckedAt: time.Now().Unix()}
+		nh := nodeHealth{Channels: make(map[string]bool), NameToID: make(map[string]string), CheckedAt: time.Now().Unix()}
 		arch := strings.ToLower(s.Type)
 		if arch == "zhuoquiptv" || arch == "zhuoqu" || arch == "iptv" {
 			u := fmt.Sprintf("http://%s:%s/playlist.m3u?type=hls", s.IP, s.Port)
@@ -1132,8 +1143,18 @@ func refreshHealthOnce() {
 				resp.Body.Close()
 				if resp.StatusCode == 200 {
 					nh.Online = true
+					var curName string
 					for _, line := range strings.Split(string(raw), "\n") {
 						line = strings.TrimSpace(line)
+						if strings.HasPrefix(line, "#EXTINF:") {
+							if idx := strings.LastIndex(line, ","); idx >= 0 {
+								curName = strings.TrimSpace(line[idx+1:])
+							}
+							continue
+						}
+						if line == "" || strings.HasPrefix(line, "#") {
+							continue
+						}
 						if idx := strings.Index(line, "/hls/"); idx >= 0 {
 							rest := line[idx+5:]
 							if slash := strings.Index(rest, "/"); slash > 0 {
@@ -1142,8 +1163,15 @@ func refreshHealthOnce() {
 									nh.Channels[id] = true
 									nh.ChList = append(nh.ChList, id)
 								}
+								if curName != "" {
+									nkey := normChannelName(curName)
+									if _, exists := nh.NameToID[nkey]; !exists {
+										nh.NameToID[nkey] = id
+									}
+								}
 							}
 						}
+						curName = ""
 					}
 				}
 			}
@@ -1162,15 +1190,41 @@ func refreshHealthOnce() {
 	healthLock.Unlock()
 }
 
+func resolveNodeTargetID(s M3u8Source, name string) (string, bool) {
+	key := strings.ToLower(strings.TrimSpace(name))
+	cacheLock.RLock()
+	manual := cacheMenuMap[key]
+	normName := cacheMenuNames[key]
+	cacheLock.RUnlock()
+
+	healthLock.RLock()
+	nh, known := healthCache[s.Name]
+	healthLock.RUnlock()
+
+	// 1. 优先按该节点实时拉取的“频道名 -> ch_xxxxxxxx”动态匹配（不同服务器 ID 不同也能无缝调度）
+	if known && normName != "" {
+		if nodeID := nh.NameToID[normName]; nodeID != "" {
+			return nodeID, true
+		}
+	}
+	// 2. 其次使用手动关联的 iptv_id
+	if manual != "" {
+		if !known || len(nh.Channels) == 0 || nh.Channels[manual] {
+			return manual, true
+		}
+		return manual, false
+	}
+	// 3. 若本身就是 ch_ ID，检查是否在节点上
+	if !known || len(nh.Channels) == 0 || nh.Channels[name] {
+		return name, true
+	}
+	return name, false
+}
+
 func buildSourceURL(s M3u8Source, name string) string {
 	arch := strings.ToLower(s.Type)
 	if arch == "zhuoquiptv" || arch == "zhuoqu" || arch == "iptv" {
-		targetID := name
-		cacheLock.RLock()
-		if mapped := cacheMenuMap[strings.ToLower(name)]; mapped != "" {
-			targetID = mapped
-		}
-		cacheLock.RUnlock()
+		targetID, _ := resolveNodeTargetID(s, name)
 		return fmt.Sprintf("http://%s:%s/hls/%s/index.m3u8", s.IP, s.Port, targetID)
 	}
 	return fmt.Sprintf("http://%s:%s/%s.m3u8", s.IP, s.Port, name)
@@ -1188,15 +1242,8 @@ func canServe(s M3u8Source, name string) bool {
 	}
 	arch := strings.ToLower(s.Type)
 	if arch == "zhuoquiptv" || arch == "zhuoqu" || arch == "iptv" {
-		targetID := name
-		cacheLock.RLock()
-		if mapped := cacheMenuMap[strings.ToLower(name)]; mapped != "" {
-			targetID = mapped
-		}
-		cacheLock.RUnlock()
-		if len(nh.Channels) > 0 && !nh.Channels[targetID] {
-			return false
-		}
+		_, ok := resolveNodeTargetID(s, name)
+		return ok
 	}
 	return true
 }

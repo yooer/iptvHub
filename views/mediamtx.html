@@ -82,33 +82,21 @@
 </nav>
 
 <div class="container">
-    <div class="stats-grid">
-        <div class="stat-card">
-            <div class="stat-icon green"><i class="fa-solid fa-server"></i></div>
-            <div><div class="stat-val" id="st_online">0 / 0</div><div class="stat-lbl">在线节点</div></div>
-        </div>
-        <div class="stat-card">
-            <div class="stat-icon blue"><i class="fa-solid fa-tv"></i></div>
-            <div><div class="stat-val" id="st_channels">0</div><div class="stat-lbl">节点总频道数</div></div>
-        </div>
-        <div class="stat-card">
-            <div class="stat-icon purple"><i class="fa-solid fa-box"></i></div>
-            <div><div class="stat-val">本地安装包</div><div class="stat-lbl">SSH 直传部署（含防火墙放行）</div></div>
-        </div>
-    </div>
-
     <div class="page-header">
         <div>
             <h1>桌趣 IPTV 节点集群</h1>
-            <p>集中管理分布式桌趣 IPTV 服务节点，支持本地安装包一键部署、端口放行与启停控制</p>
+            <p>集中管理分布式桌趣 IPTV 服务节点，支持本地安装包一键部署、端口放行与启停控制 · 当前在线 <b id="st_online" style="color:#10B981;">0 / 0</b> · 频道 <b id="st_channels" style="color:#3b82f6;">0</b></p>
         </div>
         <button class="btn-primary" onclick="openEdit()"><i class="fa-solid fa-plus"></i>添加节点</button>
     </div>
 
     <div class="card">
         <div class="card-header">
-            <div class="card-icon"><i class="fa-solid fa-list"></i></div>
-            <div class="card-title">节点管理列表</div>
+            <div class="card-icon"><i class="fa-solid fa-list-ul"></i></div>
+            <div>
+                <div class="card-title">节点管理列表</div>
+                <div style="font-size:12px;color:#94a3b8;margin-top:2px;">使用内置本地安装包 (pkg/server) 通过 SSH 直接部署</div>
+            </div>
         </div>
         <table>
             <thead>
@@ -208,7 +196,7 @@ function render() {
             <td><b>${n.channels || 0}</b></td>
             <td style="font-family:monospace;font-size:12px;">HTTPS :${n.api_port || 443} / 输出 :${n.hls_port || 5678}</td>
             <td>
-                <div class="ops">
+                <div class="ops" style="justify-content:flex-end;">
                     <button class="op-btn pri" onclick="deployNode('${n.ip}')"><i class="fa-solid fa-rocket"></i>一键部署</button>
                     <button class="op-btn" onclick="ctrl('${n.ip}','restart')"><i class="fa-solid fa-rotate"></i>重启</button>
                     <button class="op-btn" onclick="ctrl('${n.ip}','stop')"><i class="fa-solid fa-stop"></i>停止</button>
